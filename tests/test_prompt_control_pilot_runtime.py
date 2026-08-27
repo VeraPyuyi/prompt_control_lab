@@ -4,6 +4,7 @@ import importlib
 import json
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -543,11 +544,18 @@ def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases_twenty_times(
 
     def acquire_one(_: int) -> SharedGpuLease:
         clock = [0.0]
+
+        def yield_and_advance(seconds: float) -> None:
+            # Let the competing thread release the real kernel queue lock before
+            # advancing this worker's synthetic admission deadline.
+            time.sleep(0.001)
+            clock[0] += seconds
+
         return acquire_shared_gpu_lease(
             lock_root=tmp_path,
             snapshot=lambda: readings,
             monotonic=lambda: clock[0],
-            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            sleep=yield_and_advance,
             total_deadline_seconds=2,
             policy=policy,
         )
