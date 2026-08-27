@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,37 @@ def _protocol() -> dict[str, object]:
             {"official_model_id": model_id}
             for model_id in (GRANITE, MINISTRAL, QWEN)
         ],
-        "groups": {"training": {"seeds": "1101, 1102, 1103, 1104"}},
+        "groups": {
+            "training": {"seeds": "1101, 1102, 1103, 1104"},
+            "runtime": {
+                "gpu_wait_timeout_seconds": 28800,
+                "gpu_sharing": {
+                    "mode": "shared_capacity",
+                    "admission_window_seconds": 600,
+                    "poll_seconds": 60,
+                    "minimum_free_memory_mib": 57344,
+                    "process_memory_cap_mib": 45056,
+                    "reserve_memory_mib": 12288,
+                    "maximum_external_growth_mib": 2048,
+                    "maximum_median_utilization_percent": 40,
+                    "maximum_peak_utilization_percent": 70,
+                    "emergency_free_memory_mib": 10240,
+                    "external_growth_stop_mib": 8192,
+                    "maximum_parallel_models": 3,
+                },
+            },
+        },
     }
+
+
+def _protocol_before_shared_mode(protocol: dict[str, object]) -> dict[str, object]:
+    legacy = deepcopy(protocol)
+    groups = legacy["groups"]
+    assert isinstance(groups, dict)
+    runtime = groups["runtime"]
+    assert isinstance(runtime, dict)
+    del runtime["gpu_sharing"]
+    return legacy
 
 
 def _worker_protocol(protocol: dict[str, object], model_id: str) -> dict[str, object]:
@@ -208,6 +238,58 @@ def test_merge_rejects_protocol_mismatch_before_publish(tmp_path: Path) -> None:
         merge_worker_shards(canonical, worker_root, mapping, protocol)
 
     assert _tree_bytes(canonical) == before
+
+
+def test_merge_accepts_canonical_protocol_missing_only_shared_policy(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_evidence_merge import merge_worker_shards
+
+    worker_root, mapping, protocol = _three_shards(tmp_path)
+    canonical = tmp_path / "canonical"
+    _make_store(
+        canonical,
+        protocol=_protocol_before_shared_mode(protocol),
+        model_id=None,
+        records=(_runtime_record(GRANITE, attempt=None),),
+    )
+
+    merge_worker_shards(canonical, worker_root, mapping, protocol)
+
+    assert json.loads(
+        (canonical / "protocol.json").read_text(encoding="utf-8")
+    ) == protocol
+
+
+@pytest.mark.parametrize("change", ("scientific", "runtime", "policy"))
+def test_canonical_protocol_migration_rejects_every_other_difference(
+    tmp_path: Path, change: str
+) -> None:
+    from promptcontrollab.prompt_control_evidence_merge import merge_worker_shards
+
+    worker_root, mapping, protocol = _three_shards(tmp_path)
+    candidate = deepcopy(protocol)
+    groups = candidate["groups"]
+    assert isinstance(groups, dict)
+    runtime = groups["runtime"]
+    assert isinstance(runtime, dict)
+    if change == "scientific":
+        training = groups["training"]
+        assert isinstance(training, dict)
+        training["seeds"] = "1101"
+        del runtime["gpu_sharing"]
+    elif change == "runtime":
+        runtime["gpu_wait_timeout_seconds"] = 1
+        del runtime["gpu_sharing"]
+    else:
+        sharing = runtime["gpu_sharing"]
+        assert isinstance(sharing, dict)
+        sharing["process_memory_cap_mib"] = 1
+    canonical = tmp_path / "canonical"
+    _make_store(canonical, protocol=candidate, model_id=None)
+
+    with pytest.raises(ValueError, match="protocol"):
+        merge_worker_shards(canonical, worker_root, mapping, protocol)
 
 
 def test_merge_rejects_wrong_model_record(tmp_path: Path) -> None:

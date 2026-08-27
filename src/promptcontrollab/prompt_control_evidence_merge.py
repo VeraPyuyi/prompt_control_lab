@@ -261,12 +261,14 @@ def _reject_symlinks(root: Path) -> None:
 def _validate_protocol(path: Path, expected: JsonDict, *, model_id: str | None) -> None:
     raw = _read_json_object(path)
     worker_scope = raw.pop("worker_scope", None)
-    if raw != expected:
-        raise ValueError("evidence protocol does not match the expected protocol")
     if model_id is None:
         if worker_scope is not None:
             raise ValueError("canonical protocol must not contain worker scope")
+        if not _canonical_protocol_matches(raw, expected):
+            raise ValueError("evidence protocol does not match the expected protocol")
         return
+    if raw != expected:
+        raise ValueError("evidence protocol does not match the expected protocol")
     expected_scope = {
         "model_id": model_id,
         "evidence_scope": "model_only",
@@ -274,6 +276,20 @@ def _validate_protocol(path: Path, expected: JsonDict, *, model_id: str | None) 
     }
     if worker_scope != expected_scope:
         raise ValueError("worker protocol scope does not match its assigned model")
+
+
+def _canonical_protocol_matches(actual: JsonDict, expected: JsonDict) -> bool:
+    if actual == expected:
+        return True
+    legacy = _json_object(expected)
+    groups = legacy.get("groups")
+    if not isinstance(groups, dict):
+        return False
+    runtime = groups.get("runtime")
+    if not isinstance(runtime, dict) or "gpu_sharing" not in runtime:
+        return False
+    del runtime["gpu_sharing"]
+    return actual == legacy
 
 
 def _validate_source_statuses(statuses: Sequence[Mapping[str, object]]) -> None:
