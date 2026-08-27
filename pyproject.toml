@@ -45,6 +45,14 @@ hf = [
   "torch>=2.1",
   "transformers>=4.40"
 ]
+pilot = [
+  "numpy>=1.24,<2.0",
+  "scipy>=1.10",
+  "torch>=2.1",
+  "transformers==5.15.1",
+  "accelerate>=1.1.0",
+  "datasets>=2.19"
+]
 posttrain = [
   "numpy>=1.24,<2.0",
   "torch>=2.1",
