@@ -360,9 +360,12 @@ def _numeric_value(text: str) -> Fraction | None:
     if slash is not None:
         return _decimal_fraction(slash.group(1), slash.group(2))
     try:
-        return Fraction(Decimal(text))
-    except (InvalidOperation, ValueError, ZeroDivisionError):
+        decimal_value = Decimal(text)
+    except InvalidOperation:
         return None
+    if not decimal_value.is_finite():
+        return None
+    return Fraction(decimal_value)
 
 
 def _decimal_fraction(numerator: str, denominator: str) -> Fraction | None:
