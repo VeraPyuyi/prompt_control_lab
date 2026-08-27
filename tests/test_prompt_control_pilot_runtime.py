@@ -772,6 +772,33 @@ def test_candidate_can_mature_on_non_aligned_final_observation() -> None:
     assert snapshots[0] == 4
 
 
+def test_snapshot_reaching_next_deadline_does_not_duplicate_tracker_timestamp() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshot_times: list[float] = []
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshot_times.append(clock[0])
+        if len(snapshot_times) == 1:
+            clock[0] = 5.0
+        return (_shared_ready_reading(index=0),)
+
+    admissions = wait_for_shared_gpu_admissions(
+        snapshot=snapshot,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        total_deadline_seconds=15,
+        policy=SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5),
+    )
+
+    assert admissions[0].admitted_at == 15.0
+    assert snapshot_times == [0.0, 10.0, 15.0]
+
+
 def test_process_memory_cap_sets_before_readback_and_accepts_small_numeric_noise() -> None:
     from promptcontrollab.prompt_control_pilot_runtime import apply_process_memory_cap
 
