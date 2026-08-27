@@ -1489,10 +1489,11 @@ def test_runner_dispatches_pilot_mode_before_fixed_export(
 
     source = Path(__file__).resolve().parents[1] / "examples/prompt_control_iclr26.yaml"
     spec_path = tmp_path / "pilot.yaml"
+    exclusive_protocol = source.read_text(encoding="utf-8").replace(
+        "../runs/prompt-control-iclr26-three-model-pilot", "evidence"
+    ).split("  gpu_sharing:\n", maxsplit=1)[0]
     spec_path.write_text(
-        source.read_text(encoding="utf-8").replace(
-            "../runs/prompt-control-iclr26-three-model-pilot", "evidence"
-        ),
+        exclusive_protocol,
         encoding="utf-8",
     )
     called: list[str] = []

@@ -48,6 +48,11 @@ from promptcontrollab.prompt_control_schema import (
     read_prompt_control_spec_yaml,
     validate_prompt_control_spec_shape,
 )
+from promptcontrollab.prompt_control_shared_supervisor import (
+    SharedSupervisorDependencies,
+    build_shared_worker_dependencies,
+    run_shared_prompt_control_supervisor,
+)
 
 OUTPUT_FILENAMES = (
     "theory_certificate.json",
@@ -467,17 +472,45 @@ def run_prompt_control_diagnosis(
     out_dir: Path,
     *,
     pilot_dependencies: PilotExecutionDependencies | object | None = None,
+    shared_supervisor_dependencies: SharedSupervisorDependencies | object | None = None,
 ) -> JsonDict:
     """Run the paper entrypoint, degrading safely when production evidence is absent."""
 
     spec = load_prompt_control_spec(spec_path)
     if spec.execution_mode in {"pilot_smoke", "pilot_training"}:
         worker_context = resolve_pilot_worker_context(spec)
-        dependencies = (
-            build_default_pilot_dependencies(spec)
-            if pilot_dependencies is None
-            else cast(PilotExecutionDependencies, pilot_dependencies)
-        )
+        if worker_context is None and _uses_shared_capacity(spec):
+            supervisor_result = run_shared_prompt_control_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if shared_supervisor_dependencies is None
+                    else cast(
+                        SharedSupervisorDependencies,
+                        shared_supervisor_dependencies,
+                    )
+                ),
+            )
+            if not supervisor_result.terminal:
+                return {
+                    "status": supervisor_result.lifecycle_status,
+                    "lifecycle_status": supervisor_result.lifecycle_status,
+                    "scientific_status": supervisor_result.scientific_status,
+                    "scientific_validation": False,
+                    "reason": supervisor_result.reason,
+                    "outputs": [],
+                }
+            return _publish_pilot_outputs(spec, out_dir)
+        if pilot_dependencies is None:
+            dependencies = (
+                build_shared_worker_dependencies(spec)
+                if worker_context is not None and _uses_shared_capacity(spec)
+                else build_default_pilot_dependencies(spec)
+            )
+        else:
+            dependencies = cast(PilotExecutionDependencies, pilot_dependencies)
         result = execute_pilot(spec, dependencies=dependencies)
         if worker_context is not None:
             return {
@@ -490,31 +523,7 @@ def run_prompt_control_diagnosis(
                 ),
                 "outputs": [],
             }
-        assert spec.evidence_dir is not None
-        try:
-            aggregate = summarize_internal_evidence(spec.evidence_dir)
-            status = PromptControlStatus(str(aggregate["scientific_status"]))
-            reason = str(aggregate["reason"])
-            raw_record_count = int(aggregate["record_count"])
-        except (KeyError, TypeError, ValueError, RuntimeError):
-            status = PromptControlStatus.INVALID
-            reason = "Pilot internal evidence failed closed consistency validation."
-            raw_record_count = 0
-        documents = _build_documents(
-            spec,
-            status=status,
-            reason=reason,
-            raw_record_count=raw_record_count,
-        )
-        written = write_prompt_control_outputs(out_dir, documents)
-        scan_prompt_control_outputs(written)
-        claim = documents["claim_check"]
-        return {
-            "status": str(claim["status"]),
-            "scientific_validation": False,
-            "reason": str(claim["reason"]),
-            "outputs": [path.name for path in written],
-        }
+        return _publish_pilot_outputs(spec, out_dir)
     inspection = _inspect_production_evidence(spec.production_evidence_dir)
     if inspection.estimator_payload is not None and inspection.records:
         try:
@@ -545,6 +554,43 @@ def run_prompt_control_diagnosis(
     return {
         "status": str(claim["status"]),
         "scientific_validation": bool(claim["scientific_validation"]),
+        "reason": str(claim["reason"]),
+        "outputs": [path.name for path in written],
+    }
+
+
+def _uses_shared_capacity(spec: PromptControlExperimentSpec) -> bool:
+    runtime = spec.protocol_groups.get("runtime", {})
+    policy = runtime.get("gpu_sharing")
+    return isinstance(policy, Mapping) and policy.get("mode") == "shared_capacity"
+
+
+def _publish_pilot_outputs(
+    spec: PromptControlExperimentSpec,
+    out_dir: Path,
+) -> JsonDict:
+    assert spec.evidence_dir is not None
+    try:
+        aggregate = summarize_internal_evidence(spec.evidence_dir)
+        status = PromptControlStatus(str(aggregate["scientific_status"]))
+        reason = str(aggregate["reason"])
+        raw_record_count = int(aggregate["record_count"])
+    except (KeyError, TypeError, ValueError, RuntimeError):
+        status = PromptControlStatus.INVALID
+        reason = "Pilot internal evidence failed closed consistency validation."
+        raw_record_count = 0
+    documents = _build_documents(
+        spec,
+        status=status,
+        reason=reason,
+        raw_record_count=raw_record_count,
+    )
+    written = write_prompt_control_outputs(out_dir, documents)
+    scan_prompt_control_outputs(written)
+    claim = documents["claim_check"]
+    return {
+        "status": str(claim["status"]),
+        "scientific_validation": False,
         "reason": str(claim["reason"]),
         "outputs": [path.name for path in written],
     }

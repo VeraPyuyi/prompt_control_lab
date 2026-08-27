@@ -779,3 +779,173 @@ def test_partial_internal_worker_environment_is_rejected_before_output(
         )
 
     assert not out_dir.exists()
+
+
+def test_runner_dispatches_explicit_shared_mode_without_entering_exclusive_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_shared_supervisor import SharedSupervisorResult
+
+    source = Path(__file__).resolve().parents[1] / "examples/prompt_control_iclr26.yaml"
+    spec_path = tmp_path / "pilot.yaml"
+    spec_path.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "../runs/prompt-control-iclr26-three-model-pilot", "canonical"
+        ),
+        encoding="utf-8",
+    )
+    called: list[tuple[Path, Path, object]] = []
+
+    def fake_supervisor(
+        spec: object,
+        *,
+        spec_path: Path,
+        out_dir: Path,
+        dependencies: object,
+    ) -> SharedSupervisorResult:
+        del spec
+        called.append((spec_path, out_dir, dependencies))
+        return SharedSupervisorResult(
+            terminal=False,
+            lifecycle_status="QUEUED",
+            scientific_status="INCONCLUSIVE",
+            reason="Shared capacity is not currently available.",
+        )
+
+    monkeypatch.setattr(runner, "run_shared_prompt_control_supervisor", fake_supervisor)
+    monkeypatch.setattr(
+        runner,
+        "execute_pilot",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("exclusive executor")),
+    )
+    dependency = object()
+    out_dir = tmp_path / "out"
+
+    summary = runner.run_prompt_control_diagnosis(
+        spec_path,
+        out_dir,
+        shared_supervisor_dependencies=dependency,
+    )
+
+    assert called == [(spec_path, out_dir, dependency)]
+    assert summary == {
+        "status": "QUEUED",
+        "lifecycle_status": "QUEUED",
+        "scientific_status": "INCONCLUSIVE",
+        "scientific_validation": False,
+        "reason": "Shared capacity is not currently available.",
+        "outputs": [],
+    }
+    assert not out_dir.exists()
+
+
+def test_runner_publishes_six_outputs_once_after_shared_supervisor_is_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_shared_supervisor import SharedSupervisorResult
+
+    source = Path(__file__).resolve().parents[1] / "examples/prompt_control_iclr26.yaml"
+    spec_path = tmp_path / "pilot.yaml"
+    spec_path.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "../runs/prompt-control-iclr26-three-model-pilot", "canonical"
+        ),
+        encoding="utf-8",
+    )
+    supervisor_calls: list[bool] = []
+    summary_calls: list[Path] = []
+
+    def fake_supervisor(*args: object, **kwargs: object) -> SharedSupervisorResult:
+        del args, kwargs
+        supervisor_calls.append(True)
+        return SharedSupervisorResult(
+            terminal=True,
+            lifecycle_status="COMPLETE",
+            scientific_status="INCONCLUSIVE",
+            reason="All models terminal.",
+            merge_summary={
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+            },
+        )
+
+    def fake_summary(path: Path) -> dict[str, object]:
+        summary_calls.append(path)
+        return {
+            "scientific_status": "INCONCLUSIVE",
+            "reason": "Pilot remains non-production.",
+            "record_count": 9,
+        }
+
+    monkeypatch.setattr(runner, "run_shared_prompt_control_supervisor", fake_supervisor)
+    monkeypatch.setattr(runner, "summarize_internal_evidence", fake_summary)
+    out_dir = tmp_path / "out"
+
+    result = runner.run_prompt_control_diagnosis(spec_path, out_dir)
+
+    assert supervisor_calls == [True]
+    assert summary_calls == [tmp_path / "canonical"]
+    assert result["status"] == "INCONCLUSIVE"
+    assert set(result["outputs"]) == set(runner.OUTPUT_FILENAMES)
+    assert {path.name for path in out_dir.iterdir()} == set(runner.OUTPUT_FILENAMES)
+
+
+def test_internal_shared_worker_builds_capped_worker_dependencies_not_exclusive_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_hf import model_slug
+    from promptcontrollab.prompt_control_pilot_executor import PilotExecutionResult
+
+    source = Path(__file__).resolve().parents[1] / "examples/prompt_control_iclr26.yaml"
+    spec_path = tmp_path / "pilot.yaml"
+    spec_path.write_text(
+        source.read_text(encoding="utf-8").replace(
+            "../runs/prompt-control-iclr26-three-model-pilot", "canonical"
+        ),
+        encoding="utf-8",
+    )
+    canonical = tmp_path / "canonical"
+    model_id = "ibm-granite/granite-4.1-8b"
+    shard = Path(f"{canonical}.workers") / model_slug(model_id)
+    for name, value in {
+        "PCL_PILOT_MODEL_ID": model_id,
+        "PCL_PILOT_EVIDENCE_DIR": str(shard.resolve()),
+        "PCL_PILOT_BUDGET_PATH": str((canonical / "runtime_budget.json").resolve()),
+        "PCL_PILOT_EXECUTION_ATTEMPT": "1",
+        "PCL_PILOT_DEFER_OUTPUTS": "1",
+        "PCL_PILOT_GPU_INDEX": "3",
+    }.items():
+        monkeypatch.setenv(name, value)
+    shared_dependencies = object()
+    monkeypatch.setattr(
+        runner,
+        "build_shared_worker_dependencies",
+        lambda spec: shared_dependencies,
+    )
+    monkeypatch.setattr(
+        runner,
+        "build_default_pilot_dependencies",
+        lambda spec: (_ for _ in ()).throw(AssertionError("exclusive runtime")),
+    )
+
+    def fake_execute(spec: object, *, dependencies: object) -> PilotExecutionResult:
+        del spec
+        assert dependencies is shared_dependencies
+        return PilotExecutionResult(
+            lifecycle_status="PREEMPTED",
+            scientific_status="INCONCLUSIVE",
+            evidence_dir=shard,
+            complete_runs=0,
+            failed_runs=0,
+            preempted_runs=1,
+        )
+
+    monkeypatch.setattr(runner, "execute_pilot", fake_execute)
+
+    result = runner.run_prompt_control_diagnosis(spec_path, tmp_path / "out")
+
+    assert result["status"] == "PREEMPTED"
+    assert result["outputs"] == []

@@ -87,6 +87,7 @@ from promptcontrollab.posttrain_pilot_data import (
 from promptcontrollab.posttrain_pilot_runner import execute_sft_pilot
 from promptcontrollab.pr_summary import write_pr_summary
 from promptcontrollab.prompt_context import load_prompt_context
+from promptcontrollab.prompt_control_runner import run_prompt_control_diagnosis
 from promptcontrollab.prompt_diff import render_prompt_diff
 from promptcontrollab.prompt_guard import guard_prompt
 from promptcontrollab.prompt_improver import improve_prompt
@@ -1618,6 +1619,24 @@ def build_parser() -> argparse.ArgumentParser:
     diagnose_parser.add_argument("--iterations", type=int, default=200)
     diagnose_parser.add_argument("--language", choices=["en", "zh"], default="en")
     diagnose_parser.set_defaults(func=_cmd_diagnose)
+    diagnose_subcommands = diagnose_parser.add_subparsers(dest="diagnose_command")
+    prompt_control_parser = diagnose_subcommands.add_parser(
+        "prompt-control",
+        help="Run the fail-closed paper-specific prompt-control certificate workflow.",
+    )
+    prompt_control_parser.add_argument(
+        "--spec",
+        type=Path,
+        required=True,
+        help="Dependency-free prompt-control experiment YAML.",
+    )
+    prompt_control_parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Directory for the five JSON certificates and report.html.",
+    )
+    prompt_control_parser.set_defaults(func=_cmd_prompt_control_diagnose)
 
     gap_status_parser = subcommands.add_parser(
         "gap-status",
@@ -3953,6 +3972,14 @@ def _cmd_diagnose(args: argparse.Namespace) -> None:
         )
     )
     print("\n".join(_research_output_guide_lines(summary_dir_path, language=args.language)))
+
+
+def _cmd_prompt_control_diagnose(args: argparse.Namespace) -> None:
+    payload = run_prompt_control_diagnosis(args.spec, args.out)
+    print(f"Prompt-control diagnosis status: {payload['status']}")
+    print(payload["reason"])
+    if payload.get("outputs"):
+        print(f"Report: {args.out / 'report.html'}")
 
 
 def _cmd_gap_status(args: argparse.Namespace) -> None:
