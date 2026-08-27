@@ -212,6 +212,22 @@ def test_merge_three_shards_migrates_attempts_and_sorts_semantically(
         "scientific_status": "INCONCLUSIVE",
         "source_status_counts": {"INCONCLUSIVE": 3},
     }
+
+
+def test_merge_accepts_the_internal_runtime_budget_lock_in_canonical_input(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_evidence_merge import merge_worker_shards
+
+    worker_root, mapping, protocol = _three_shards(tmp_path)
+    canonical = tmp_path / "canonical"
+    _make_store(canonical, protocol=protocol, model_id=None)
+    (canonical / "runtime_budget.json").write_text("{}", encoding="utf-8")
+    (canonical / ".runtime_budget.json.lock").write_text("", encoding="utf-8")
+
+    merge_worker_shards(canonical, worker_root, mapping, protocol)
+
+    assert not (canonical / ".runtime_budget.json.lock").exists()
     assert not {
         "theory_certificate.json",
         "effect_decomposition.json",

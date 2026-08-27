@@ -59,6 +59,7 @@ _CANONICAL_ROOT_NAMES = frozenset(
         "runs",
         "pilot_status.json",
         "runtime_budget.json",
+        ".runtime_budget.json.lock",
     }
 )
 
