@@ -140,7 +140,7 @@ def test_checkpoint_selection_uses_earliest_exact_tie() -> None:
     assert select_best_checkpoint({0: 2.0, 10: 1.0, 20: 1.0}) == 10
 
 
-def _profile_spec() -> object:
+def _profile_spec(model_ids: str = "ibm-granite/granite-4.1-8b") -> Any:
     from dataclasses import asdict
 
     from promptcontrollab.prompt_control_pilot_runtime import FROZEN_SHARED_GPU_POLICY
@@ -154,7 +154,7 @@ def _profile_spec() -> object:
             "experiment_id": "profile-only-pilot",
             "evidence_dir": None,
             "protocol_groups": {
-                "models": {"ids": "ibm-granite/granite-4.1-8b"},
+                "models": {"ids": model_ids},
                 "tasks": {"pilot": "ECQA, MATH-500"},
                 "training": {"prompt_length": 8, "seeds": "1101, 1102, 1103, 1104"},
                 "runtime": {
@@ -229,6 +229,49 @@ class _ProfileAdapter(_FakeAdapter):
                 "negative_readout_delta": -0.1,
             },
         )()
+
+
+def _tokenizer_profile_manifest(task: str) -> object:
+    gold = "A" if task == "ecqa" else "solution\nFinal Answer: 1"
+    return type(
+        "Manifest",
+        (),
+        {
+            "pools": {
+                "optimization": (_Item("first", f"{task}-first", gold, "1"),),
+                "selection": (_Item("second", f"{task}-second", gold, "1"),),
+                "p0": (),
+                "crossfit": (),
+                "pseudo_heldout": (),
+            }
+        },
+    )()
+
+
+class _TokenizerSpecificProfileAdapter(_ProfileAdapter):
+    def __init__(self, model_id: str, sequence_lengths: dict[str, int]) -> None:
+        super().__init__(model_id)
+        self.sequence_lengths = sequence_lengths
+
+    def encode_supervised(self, user_text: str, assistant_gold: str) -> _Batch:
+        self.encoded.append((user_text, assistant_gold))
+        target_ids = (
+            [101 + "ABCDE".index(assistant_gold)]
+            if assistant_gold in "ABCDE" and len(assistant_gold) == 1
+            else list(range(201, 201 + max(1, len(assistant_gold.split()))))
+        )
+        total_length = self.sequence_lengths.get(user_text, max(2, len(user_text)))
+        prefix_length = max(1, total_length - len(target_ids))
+        input_ids = np.asarray([*([1] * prefix_length), *target_ids], dtype=np.int64)
+        labels = np.asarray([-100] * prefix_length + target_ids, dtype=np.int64)
+        return _Batch(
+            user_text,
+            assistant_gold,
+            input_ids,
+            labels,
+            prefix_length,
+            len(input_ids),
+        )
 
 
 def test_runtime_profile_is_real_isolated_allowlisted_and_deterministic(tmp_path: Path) -> None:
@@ -328,6 +371,68 @@ def test_runtime_profile_is_real_isolated_allowlisted_and_deterministic(tmp_path
         assert forbidden not in serialized
 
 
+def test_runtime_profile_selects_longest_items_per_model_tokenizer_and_task(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_hf import (
+        GRANITE_MODEL_ID,
+        MINISTRAL_MODEL_ID,
+        QWEN_MODEL_ID,
+    )
+    from promptcontrollab.prompt_control_pilot_executor import profile_model_runtime
+
+    models = (GRANITE_MODEL_ID, MINISTRAL_MODEL_ID, QWEN_MODEL_ID)
+    lengths = {
+        GRANITE_MODEL_ID: {
+            "ecqa-first": 60,
+            "ecqa-second": 30,
+            "math-first": 20,
+            "math-second": 70,
+        },
+        MINISTRAL_MODEL_ID: {
+            "ecqa-first": 25,
+            "ecqa-second": 55,
+            "math-first": 65,
+            "math-second": 35,
+        },
+        QWEN_MODEL_ID: {
+            "ecqa-first": 50,
+            "ecqa-second": 50,
+            "math-first": 20,
+            "math-second": 40,
+        },
+    }
+    expected = {
+        GRANITE_MODEL_ID: ["ecqa-first", "math-second"],
+        MINISTRAL_MODEL_ID: ["ecqa-second", "math-first"],
+        QWEN_MODEL_ID: ["ecqa-first", "math-second"],
+    }
+    spec = _profile_spec(", ".join(models))
+
+    for gpu_index, model_id in enumerate(models):
+        adapter = _TokenizerSpecificProfileAdapter(model_id, lengths[model_id])
+        clock = iter((0.0, 1.0, 2.0, 3.0))
+        result = profile_model_runtime(
+            spec,
+            model_id,
+            adapter_session_factory=lambda _, current=adapter: nullcontext(current),
+            manifests={
+                "ecqa": _tokenizer_profile_manifest("ecqa"),
+                "math": _tokenizer_profile_manifest("math"),
+            },
+            gpu_index=gpu_index,
+            runtime_profile_root=tmp_path / "runtime_profiles",
+            reset_peak_memory=lambda index: None,
+            synchronize=lambda index: None,
+            peak_allocated_bytes=lambda index: 1024 * 1024,
+            peak_reserved_bytes=lambda index: 1024 * 1024,
+            clock=clock.__next__,
+        )
+
+        assert result["eligible"] is True
+        assert adapter.forward_users == expected[model_id]
+
+
 @pytest.mark.parametrize(
     ("failure", "expected_reason"),
     [
@@ -390,14 +495,21 @@ def test_runtime_profile_fails_closed_without_changing_configuration(
 
 
 @pytest.mark.parametrize(
-    ("failure_message", "expected_reason"),
+    ("exception_type", "failure_message", "expected_reason"),
     [
-        ("the public Torch process memory-cap getter is unavailable", "memory_cap_unavailable"),
-        ("model loader failed before adapter creation", "adapter_session_failed"),
+        (
+            RuntimeError,
+            "the public Torch process memory-cap getter is unavailable",
+            "memory_cap_unavailable",
+        ),
+        (RuntimeError, "model loader failed before adapter creation", "adapter_session_failed"),
+        (OSError, "local model files became unreadable", "adapter_session_failed"),
+        (ImportError, "optional loader dependency is unavailable", "adapter_session_failed"),
     ],
 )
 def test_runtime_profile_records_session_failure_without_adapter_evidence(
     tmp_path: Path,
+    exception_type: type[Exception],
     failure_message: str,
     expected_reason: str,
 ) -> None:
@@ -407,7 +519,7 @@ def test_runtime_profile_records_session_failure_without_adapter_evidence(
 
     @contextmanager
     def rejected_session(_model_id: str) -> Any:
-        raise RuntimeError(f"{failure_message}; external handle 123")
+        raise exception_type(f"{failure_message}; external handle 123")
         yield  # pragma: no cover - context-manager typing only
 
     result = profile_model_runtime(
@@ -435,6 +547,37 @@ def test_runtime_profile_records_session_failure_without_adapter_evidence(
     assert (tmp_path / "runtime_profiles" / "granite" / "profile.json").is_file()
     assert not (tmp_path / "records.jsonl").exists()
     assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.parametrize("exception_type", [AssertionError, KeyboardInterrupt, SystemExit])
+def test_runtime_profile_does_not_swallow_programming_errors_or_interrupts(
+    tmp_path: Path,
+    exception_type: type[BaseException],
+) -> None:
+    from contextlib import contextmanager
+
+    from promptcontrollab.prompt_control_pilot_executor import profile_model_runtime
+
+    @contextmanager
+    def rejected_session(_model_id: str) -> Any:
+        raise exception_type("must propagate")
+        yield  # pragma: no cover - context-manager typing only
+
+    with pytest.raises(exception_type, match="must propagate"):
+        profile_model_runtime(
+            _profile_spec(),
+            "ibm-granite/granite-4.1-8b",
+            adapter_session_factory=rejected_session,
+            manifests={"ecqa": _profile_manifest("ecqa"), "math": _profile_manifest("math")},
+            gpu_index=3,
+            runtime_profile_root=tmp_path / "runtime_profiles",
+            reset_peak_memory=lambda index: pytest.fail("probe must not start"),
+            synchronize=lambda index: pytest.fail("probe must not start"),
+            peak_allocated_bytes=lambda index: pytest.fail("probe must not start"),
+            peak_reserved_bytes=lambda index: pytest.fail("probe must not start"),
+        )
+
+    assert not (tmp_path / "runtime_profiles").exists()
 
 
 def test_ecqa_readout_uses_item_gold_against_all_other_template_target_tokens() -> None:

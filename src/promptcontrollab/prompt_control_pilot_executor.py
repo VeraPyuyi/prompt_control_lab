@@ -419,7 +419,7 @@ def profile_model_runtime(
                         clock=clock,
                     )
                 )
-    except (RuntimeError, ValueError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         lowered = str(exc).casefold()
         reason = (
             "memory_cap_unavailable"
