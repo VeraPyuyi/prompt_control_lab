@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, ClassVar
 
 import pytest
@@ -22,6 +23,7 @@ from promptcontrollab.prompt_control_production_data import (
     MATH_USER_INSTRUCTION,
     MAX_PRODUCTION_TOKENS,
     PRODUCTION_SPLIT_SEED,
+    ProductionManifest,
     ProductionSourceRows,
     build_production_manifest,
     calibration_view,
@@ -282,7 +284,7 @@ def test_production_math_prompt_and_gold_are_new_while_pilot_prompt_is_unchanged
     assert sample.prompt.endswith(MATH_USER_INSTRUCTION)
     assert "Provide the full solution" in sample.prompt
     assert sample.gold.count("Final Answer:") == 1
-    assert sample.gold.rstrip().endswith(f"Final Answer: {sample.answer}")
+    assert sample.gold.rstrip().endswith(f"Final Answer: {sample.canonical_answer}")
     assert all(part in sample.stratum for part in ("algebra", "arithmetic", "Level"))
     assert production.generation.max_new_tokens == 512
     assert production.generation.do_sample is False
@@ -310,6 +312,71 @@ def test_production_math_prompt_and_gold_are_new_while_pilot_prompt_is_unchanged
     assert MATH_USER_INSTRUCTION not in pilot.pools["optimization"][0].prompt
 
 
+def test_math_full_supervision_and_canonical_answer_are_separate_for_scoring() -> None:
+    from promptcontrollab.prompt_control_behavior import score_behavior
+
+    optimization = _all_math_train_rows(192)
+    optimization[0]["solution"] = (
+        r"An intermediate attempt gives \boxed{1}, but correction gives \boxed{2}."
+    )
+    optimization[0]["answer"] = "2"
+    manifest = build_production_manifest(
+        "math",
+        ProductionSourceRows(
+            optimization=optimization,
+            analysis=_math_rows(
+                500,
+                dataset_id=ANALYSIS_DATASET,
+                split="test",
+                configuration=None,
+            ),
+        ),
+        _tokenizers(),
+    )
+    item_id = f"math:{MATH_TRAIN_DATASET}:algebra:train:000000"
+    item = next(
+        item
+        for pool_name in ("optimization", "selection")
+        for item in manifest.pools[pool_name]
+        if item.item_id == item_id
+    )
+
+    assert item.canonical_answer == "2"
+    assert item.gold.startswith(r"An intermediate attempt gives \boxed{1}")
+    assert item.gold.rstrip().endswith("Final Answer: 2")
+    score = score_behavior("math", "Final Answer: 2", item.canonical_answer)
+    assert score.overall_behavior_risk == 0.0
+
+    serialized = next(
+        serialized
+        for pool_name in ("optimization", "selection")
+        for serialized in manifest.to_dict()["pools"][pool_name]
+        if serialized["item_id"] == item_id
+    )
+    assert serialized["canonical_answer"] == "2"
+    assert "answer" not in serialized
+
+
+def test_build_fails_closed_for_invalid_math_canonical_answer() -> None:
+    optimization = _all_math_train_rows(192)
+    optimization[0]["answer"] = "Infinity"
+
+    with pytest.raises(ValueError, match="192 eligible optimization-source rows"):
+        build_production_manifest(
+            "math",
+            ProductionSourceRows(
+                optimization=optimization,
+                analysis=_math_rows(
+                    500,
+                    dataset_id=ANALYSIS_DATASET,
+                    split="test",
+                    configuration=None,
+                ),
+            ),
+            _tokenizers(),
+        )
+
+
 def test_manifest_serializes_coordinates_protocol_boundary_without_opaque_metadata() -> None:
     manifest = build_production_manifest(
         "ecqa",
@@ -333,34 +400,111 @@ def test_manifest_serializes_coordinates_protocol_boundary_without_opaque_metada
     assert payload["derived_views"]["calibration"]
     assert payload["derived_views"]["tost_selection"]
     assert "fully-held-out" in payload["boundary"].lower()
+    assert "canonical_answer" in first
+    assert "answer" not in first
     prohibited = {"checksum", "fingerprint", "digest", "long_hex"}
     assert _walk_keys(payload).isdisjoint(prohibited)
 
 
-class ExplodingIterable(Iterable[object]):
-    def __iter__(self) -> Any:
-        raise AssertionError("fully-held-out iterable was touched")
+def _copy_manifest(
+    manifest: ProductionManifest,
+    *,
+    pools: Mapping[str, object],
+    exclusions: Mapping[str, int] | None = None,
+) -> ProductionManifest:
+    return ProductionManifest(
+        task=manifest.task,
+        split_seed=manifest.split_seed,
+        source_requests=manifest.source_requests,
+        pools=pools,  # type: ignore[arg-type]
+        exclusions=manifest.exclusions if exclusions is None else exclusions,
+        generation=manifest.generation,
+        model_ids=manifest.model_ids,
+    )
 
 
-def test_pre_heldout_selection_views_never_touch_fully_heldout_iterable() -> None:
-    pools: dict[str, Iterable[object]] = {
-        "optimization": ("optimization",),
-        "selection": ("selection",),
-        "calibration_p0": ("p0",),
-        "calibration_core": ("core",),
-        "development": ("development",),
-        "fully_heldout": ExplodingIterable(),
+def test_manifest_takes_immutable_nested_snapshots_and_serializes_copies() -> None:
+    built = build_production_manifest(
+        "ecqa",
+        ProductionSourceRows(
+            optimization=_ecqa_rows(192, split="train"),
+            analysis=[*_ecqa_rows(250, split="validation"), *_ecqa_rows(250, split="test")],
+        ),
+        _tokenizers(),
+    )
+    raw_pools = {name: list(items) for name, items in built.pools.items()}
+    raw_exclusions = dict(built.exclusions)
+    snapshot = _copy_manifest(built, pools=raw_pools, exclusions=raw_exclusions)
+    original_id = snapshot.pools["optimization"][0].item_id
+
+    raw_pools["optimization"][0] = raw_pools["fully_heldout"][0]
+    raw_pools["optimization"].append(raw_pools["fully_heldout"][1])
+    raw_pools["new_pool"] = []
+    raw_exclusions["invalid_gold"] = 999
+
+    assert snapshot.pools["optimization"][0].item_id == original_id
+    assert len(snapshot.pools["optimization"]) == 128
+    assert "new_pool" not in snapshot.pools
+    assert snapshot.exclusions["invalid_gold"] == 0
+    with pytest.raises(TypeError):
+        snapshot.pools["optimization"] = ()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        snapshot.pools["optimization"][0] = snapshot.pools["selection"][0]  # type: ignore[index]
+
+    payload = snapshot.to_dict()
+    payload["pools"]["optimization"].clear()
+    payload["derived_views"]["calibration"].clear()
+    assert len(snapshot.to_dict()["pools"]["optimization"]) == 128
+    assert len(snapshot.to_dict()["derived_views"]["calibration"]) == 200
+
+
+def test_manifest_rejects_cross_pool_object_and_item_id_aliases() -> None:
+    built = build_production_manifest(
+        "ecqa",
+        ProductionSourceRows(
+            optimization=_ecqa_rows(192, split="train"),
+            analysis=[*_ecqa_rows(250, split="validation"), *_ecqa_rows(250, split="test")],
+        ),
+        _tokenizers(),
+    )
+    object_alias = {name: list(items) for name, items in built.pools.items()}
+    object_alias["selection"][0] = object_alias["optimization"][0]
+    with pytest.raises(ValueError, match="object alias"):
+        _copy_manifest(built, pools=object_alias)
+
+    id_alias = {name: list(items) for name, items in built.pools.items()}
+    id_alias["selection"][0] = replace(
+        id_alias["selection"][0], item_id=id_alias["optimization"][0].item_id
+    )
+    with pytest.raises(ValueError, match="item id alias"):
+        _copy_manifest(built, pools=id_alias)
+
+
+def test_pre_heldout_selection_views_require_valid_manifest_and_return_only_ids() -> None:
+    manifest = build_production_manifest(
+        "ecqa",
+        ProductionSourceRows(
+            optimization=_ecqa_rows(192, split="train"),
+            analysis=[*_ecqa_rows(250, split="validation"), *_ecqa_rows(250, split="test")],
+        ),
+        _tokenizers(),
+    )
+    views = pre_heldout_selection_views(manifest)
+    heldout_ids = {item.item_id for item in manifest.pools["fully_heldout"]}
+    all_view_ids = {item_id for item_ids in views.values() for item_id in item_ids}
+
+    assert set(views) == {
+        "training",
+        "scale_rank",
+        "pair_equivalence",
+        "checkpoint",
+        "repair_selection",
     }
-
-    views = pre_heldout_selection_views(pools)
-
-    assert views == {
-        "training": ("optimization",),
-        "scale_rank": ("p0", "core"),
-        "pair_equivalence": ("p0", "core", "development"),
-        "checkpoint": ("selection",),
-        "repair_selection": ("p0", "core", "development"),
-    }
+    assert all(isinstance(item_id, str) for item_ids in views.values() for item_id in item_ids)
+    assert all_view_ids.isdisjoint(heldout_ids)
+    assert all("Final Answer:" not in item_id for item_id in all_view_ids)
+    with pytest.raises(TypeError, match="ProductionManifest"):
+        pre_heldout_selection_views(manifest.pools)  # type: ignore[arg-type]
 
 
 def _walk_keys(value: object) -> set[str]:

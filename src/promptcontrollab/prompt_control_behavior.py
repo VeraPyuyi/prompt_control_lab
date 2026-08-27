@@ -157,6 +157,8 @@ def answers_equivalent(left: str, right: str) -> bool:
     normalized_right = _normalize_answer_text(right)
     if not normalized_left or not normalized_right:
         return False
+    if _is_non_finite_decimal(normalized_left) or _is_non_finite_decimal(normalized_right):
+        return False
     if normalized_left == normalized_right:
         return True
     numeric_left = _numeric_value(normalized_left)
@@ -164,21 +166,46 @@ def answers_equivalent(left: str, right: str) -> bool:
     return numeric_left is not None and numeric_right is not None and numeric_left == numeric_right
 
 
-def score_behavior(task: str, generated_text: str, gold_answer: str) -> BehaviorScore:
+def validate_canonical_answer(task: str, answer: str) -> str:
+    """Validate one gold answer under the same closed parser/equivalence rules."""
+
+    if not isinstance(answer, str):
+        raise TypeError("canonical answer must be text")
+    normalized_task = task.lower()
+    if normalized_task == "ecqa":
+        parsed = parse_ecqa_answer(answer)
+        if not parsed.parseable or parsed.answer is None:
+            raise ValueError("ECQA canonical answer must be exactly one uppercase A-E label")
+        return parsed.answer
+    if normalized_task not in {"math", "math500", "math-500"}:
+        raise ValueError("behavior task must be 'ecqa' or 'math'")
+
+    candidate = answer.strip()
+    if not candidate or "\n" in candidate or "\r" in candidate or "Final Answer:" in candidate:
+        raise ValueError("MATH canonical answer must be one answer, not a full solution")
+    parsed = parse_math_normalized_answer(f"Final Answer: {candidate}")
+    if (
+        not parsed.parseable
+        or parsed.answer is None
+        or parsed.source != "terminal_marker"
+        or not answers_equivalent(parsed.answer, parsed.answer)
+    ):
+        raise ValueError("MATH canonical answer must be finite and deterministically parseable")
+    return parsed.answer
+
+
+def score_behavior(task: str, generated_text: str, canonical_answer: str) -> BehaviorScore:
     """Return the frozen per-item parseability/correctness/risk decomposition."""
 
     normalized_task = task.lower()
     if normalized_task == "ecqa":
         strict = parse_ecqa_answer(generated_text)
         normalized = strict
-        gold = parse_ecqa_answer(gold_answer)
-        if not gold.parseable or gold.answer is None:
-            raise ValueError("ECQA gold must be exactly one uppercase A-E label")
-        expected_answer = gold.answer
+        expected_answer = validate_canonical_answer("ecqa", canonical_answer)
     elif normalized_task in {"math", "math500", "math-500"}:
         strict = parse_math_strict_answer(generated_text)
         normalized = parse_math_normalized_answer(generated_text)
-        expected_answer = _gold_math_answer(gold_answer)
+        expected_answer = validate_canonical_answer("math", canonical_answer)
     else:
         raise ValueError("behavior task must be 'ecqa' or 'math'")
 
@@ -213,16 +240,16 @@ def score_behavior(task: str, generated_text: str, gold_answer: str) -> Behavior
     )
 
 
-def score_ecqa_behavior(generated_text: str, gold_answer: str) -> BehaviorScore:
+def score_ecqa_behavior(generated_text: str, canonical_answer: str) -> BehaviorScore:
     """Score one ECQA generation with the exact-label parser."""
 
-    return score_behavior("ecqa", generated_text, gold_answer)
+    return score_behavior("ecqa", generated_text, canonical_answer)
 
 
-def score_math_behavior(generated_text: str, gold_answer: str) -> BehaviorScore:
+def score_math_behavior(generated_text: str, canonical_answer: str) -> BehaviorScore:
     """Score one MATH generation with both frozen deterministic parsers."""
 
-    return score_behavior("math", generated_text, gold_answer)
+    return score_behavior("math", generated_text, canonical_answer)
 
 
 def _require_text(text: str) -> None:
@@ -321,6 +348,14 @@ def _normalize_answer_text(text: str) -> str:
     return _unwrap_boxed(normalized)
 
 
+def _is_non_finite_decimal(text: str) -> bool:
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return False
+    return not value.is_finite()
+
+
 def _unwrap_boxed(text: str) -> str:
     match = re.match(r"\\boxed\s*\{", text)
     if match is None:
@@ -376,17 +411,6 @@ def _decimal_fraction(numerator: str, denominator: str) -> Fraction | None:
         return Fraction(Decimal(numerator)) / denominator_value
     except (InvalidOperation, ValueError, ZeroDivisionError):
         return None
-
-
-def _gold_math_answer(gold: str) -> str:
-    _require_text(gold)
-    parsed = parse_math_normalized_answer(gold)
-    if parsed.parseable and parsed.answer is not None:
-        return parsed.answer
-    stripped = gold.strip()
-    if not stripped or "\n" in stripped or "\r" in stripped:
-        raise ValueError("MATH gold must be an answer or deterministically parseable solution")
-    return stripped
 
 
 def _escaped(text: str, index: int) -> bool:

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import random
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from promptcontrollab.files import write_json
+from promptcontrollab.prompt_control_behavior import validate_canonical_answer
 from promptcontrollab.prompt_control_hf import (
     GRANITE_MODEL_ID,
     MINISTRAL_MODEL_ID,
@@ -101,7 +103,7 @@ class ProductionItem:
     source: SourceCoordinate
     prompt: str
     gold: str
-    answer: str
+    canonical_answer: str
     stratum: str
 
 
@@ -116,6 +118,35 @@ class ProductionManifest:
     exclusions: Mapping[str, int]
     generation: GenerationProtocol
     model_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Snapshot and validate every mutable constructor input."""
+
+        normalized_task = _normalize_task(self.task)
+        if normalized_task != self.task:
+            raise ValueError("production manifest task must use its canonical name")
+        if self.split_seed != PRODUCTION_SPLIT_SEED:
+            raise ValueError(f"production split_seed must be frozen at {PRODUCTION_SPLIT_SEED}")
+
+        source_requests = tuple(self.source_requests)
+        if source_requests != dataset_requests(self.task):
+            raise ValueError("production manifest source requests must match the frozen protocol")
+        model_ids = tuple(self.model_ids)
+        if model_ids != _MODEL_IDS:
+            raise ValueError("production manifest model ids must match the frozen model panel")
+        expected_generation = GenerationProtocol(
+            max_new_tokens=8 if self.task == "ecqa" else 512
+        )
+        if self.generation != expected_generation:
+            raise ValueError("production manifest generation protocol must remain frozen")
+
+        pools = _snapshot_pools(self.pools)
+        _validate_pools(pools, task=self.task)
+        exclusions = _snapshot_exclusions(self.exclusions)
+        object.__setattr__(self, "source_requests", source_requests)
+        object.__setattr__(self, "pools", MappingProxyType(pools))
+        object.__setattr__(self, "exclusions", MappingProxyType(exclusions))
+        object.__setattr__(self, "model_ids", model_ids)
 
     @property
     def calibration(self) -> tuple[ProductionItem, ...]:
@@ -159,6 +190,9 @@ class ProductionManifest:
         """Write the deterministic manifest as normalized JSON."""
 
         write_json(path, self.to_dict())
+
+
+ProductionDataManifest = ProductionManifest
 
 
 def dataset_requests(task: str) -> tuple[DatasetRequest, ...]:
@@ -292,7 +326,6 @@ def build_production_manifest(
         "development": tuple(analysis_order[200:300]),
         "fully_heldout": tuple(analysis_order[300:500]),
     }
-    _validate_pools(pools)
     generation = GenerationProtocol(max_new_tokens=8 if normalized_task == "ecqa" else 512)
     return ProductionManifest(
         task=normalized_task,
@@ -305,45 +338,39 @@ def build_production_manifest(
     )
 
 
-def calibration_view(
-    source: ProductionManifest | Mapping[str, Iterable[Any]],
-) -> tuple[Any, ...]:
+def calibration_view(source: ProductionManifest) -> tuple[ProductionItem, ...]:
     """Return the 200-item derived calibration view without held-out access."""
 
-    pools = _pool_mapping(source)
-    return (*tuple(pools["calibration_p0"]), *tuple(pools["calibration_core"]))
+    manifest = _require_manifest(source)
+    return (*manifest.pools["calibration_p0"], *manifest.pools["calibration_core"])
 
 
-def tost_selection_view(
-    source: ProductionManifest | Mapping[str, Iterable[Any]],
-) -> tuple[Any, ...]:
+def tost_selection_view(source: ProductionManifest) -> tuple[ProductionItem, ...]:
     """Return calibration plus development for the frozen 300-item TOST view."""
 
-    pools = _pool_mapping(source)
-    return (*calibration_view(pools), *tuple(pools["development"]))
+    manifest = _require_manifest(source)
+    return (*calibration_view(manifest), *manifest.pools["development"])
 
 
-def pre_heldout_selection_views(
-    source: ProductionManifest | Mapping[str, Iterable[Any]],
-) -> dict[str, tuple[Any, ...]]:
-    """Build all pre-held-out selection views without reading the held-out iterable."""
+def pre_heldout_selection_views(source: ProductionManifest) -> dict[str, tuple[str, ...]]:
+    """Return only item ids for validated pre-held-out stage routing."""
 
-    pools = _pool_mapping(source)
-    calibration = calibration_view(pools)
-    tost = (*calibration, *tuple(pools["development"]))
+    manifest = _require_manifest(source)
+    calibration_ids = tuple(item.item_id for item in calibration_view(manifest))
+    tost_ids = (*calibration_ids, *(item.item_id for item in manifest.pools["development"]))
     return {
-        "training": tuple(pools["optimization"]),
-        "scale_rank": calibration,
-        "pair_equivalence": tost,
-        "checkpoint": tuple(pools["selection"]),
-        "repair_selection": tost,
+        "training": tuple(item.item_id for item in manifest.pools["optimization"]),
+        "scale_rank": calibration_ids,
+        "pair_equivalence": tost_ids,
+        "checkpoint": tuple(item.item_id for item in manifest.pools["selection"]),
+        "repair_selection": tost_ids,
     }
 
 
-def _pool_mapping(
-    source: ProductionManifest | Mapping[str, Iterable[Any]],
-) -> Mapping[str, Iterable[Any]]:
-    return source.pools if isinstance(source, ProductionManifest) else source
+def _require_manifest(source: object) -> ProductionManifest:
+    if not isinstance(source, ProductionManifest):
+        raise TypeError("pre-held-out views require a validated ProductionManifest")
+    return source
 
 
 def _normalize_task(task: str) -> TaskName:
@@ -466,7 +493,11 @@ def _parse_item(
     answer = _clean_text(row.get("answer")) or _extract_boxed_answer(solution)
     if not problem or not solution or not answer:
         return None
-    gold = _math_gold(solution, answer)
+    try:
+        canonical_answer = validate_canonical_answer("math", answer)
+    except ValueError:
+        return None
+    gold = _math_gold(solution, canonical_answer)
     if gold is None:
         return None
     prompt = f"{problem}\n\n{MATH_USER_INSTRUCTION}"
@@ -476,7 +507,7 @@ def _parse_item(
         source=coordinate,
         prompt=prompt,
         gold=gold,
-        answer=answer,
+        canonical_answer=canonical_answer,
         stratum=_math_stratum(row),
     )
 
@@ -497,11 +528,11 @@ def _math_stratum(row: Mapping[str, Any]) -> str:
     return "|".join(present) if present else "unspecified"
 
 
-def _math_gold(solution: str, answer: str) -> str | None:
+def _math_gold(solution: str, canonical_answer: str) -> str | None:
     marker = re.search(r"(?:^|\n)[ \t]*Final Answer:[ \t]*(.+?)[ \t]*\Z", solution)
     if marker is not None:
-        return solution if marker.group(1).strip() == answer else None
-    return solution.rstrip() + f"\nFinal Answer: {answer}"
+        return solution if marker.group(1).strip() == canonical_answer else None
+    return solution.rstrip() + f"\nFinal Answer: {canonical_answer}"
 
 
 def _extract_boxed_answer(solution: str) -> str:
@@ -594,18 +625,64 @@ def _stratified_order(
     return result
 
 
-def _validate_pools(pools: Mapping[str, tuple[ProductionItem, ...]]) -> None:
+def _snapshot_pools(pools: Mapping[str, object]) -> dict[str, tuple[ProductionItem, ...]]:
+    if not isinstance(pools, Mapping):
+        raise TypeError("production pools must be a mapping")
+    snapshot: dict[str, tuple[ProductionItem, ...]] = {}
+    for name, values in pools.items():
+        if not isinstance(name, str):
+            raise TypeError("production pool names must be strings")
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise TypeError(f"production pool {name} must be a sequence")
+        snapshot[name] = tuple(values)
+    return snapshot
+
+
+def _snapshot_exclusions(exclusions: Mapping[str, int]) -> dict[str, int]:
+    if not isinstance(exclusions, Mapping):
+        raise TypeError("production exclusions must be a mapping")
+    snapshot = dict(exclusions)
+    for name, count in snapshot.items():
+        if not isinstance(name, str):
+            raise TypeError("production exclusion names must be strings")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("production exclusion counts must be non-negative integers")
+    return snapshot
+
+
+def _validate_pools(
+    pools: Mapping[str, tuple[ProductionItem, ...]],
+    *,
+    task: TaskName,
+) -> None:
     if set(pools) != set(_POOL_COUNTS):
         raise ValueError("production pools must use exactly the frozen pool names")
-    seen: set[str] = set()
+    seen_objects: set[int] = set()
+    seen_item_ids: set[str] = set()
+    seen_sources: set[SourceCoordinate] = set()
     for name, expected_count in _POOL_COUNTS.items():
         items = pools[name]
         if len(items) != expected_count:
             raise ValueError(f"production pool {name} must contain {expected_count} items")
         for item in items:
-            if item.item_id in seen:
-                raise ValueError(f"production item appears in more than one pool: {item.item_id}")
-            seen.add(item.item_id)
+            if not isinstance(item, ProductionItem):
+                raise TypeError(f"production pool {name} must contain ProductionItem records")
+            if id(item) in seen_objects:
+                raise ValueError(f"cross-pool object alias detected for {item.item_id}")
+            if item.item_id in seen_item_ids:
+                raise ValueError(f"cross-pool item id alias detected for {item.item_id}")
+            if item.source in seen_sources:
+                raise ValueError(f"cross-pool source coordinate alias detected for {item.source}")
+            if item.task != task:
+                raise ValueError(f"production item task mismatch for {item.item_id}")
+            canonical_answer = validate_canonical_answer(item.task, item.canonical_answer)
+            if canonical_answer != item.canonical_answer:
+                raise ValueError(
+                    f"production item canonical answer is not normalized: {item.item_id}"
+                )
+            seen_objects.add(id(item))
+            seen_item_ids.add(item.item_id)
+            seen_sources.add(item.source)
 
 
 def _clean_text(value: Any) -> str:

@@ -85,6 +85,7 @@ def test_answer_equivalence_is_conservative_for_wrong_or_symbolic_forms(
 @pytest.mark.parametrize("candidate", ["Infinity", "-Infinity", "NaN"])
 def test_non_finite_numeric_candidates_are_never_equivalent(candidate: str) -> None:
     assert answers_equivalent(candidate, "0") is False
+    assert answers_equivalent(candidate, candidate) is False
 
 
 @pytest.mark.parametrize("candidate", ["Infinity", "-Infinity", "NaN"])
@@ -98,6 +99,9 @@ def test_non_finite_marker_answers_return_structured_wrong_scores(candidate: str
     assert score.conditional_error == 1.0
     assert score.overall_behavior_risk == 1.0
     assert score.extracted_answer == candidate
+
+    with pytest.raises(ValueError, match="canonical answer"):
+        score_behavior("math", f"Final Answer: {candidate}", candidate)
 
 
 def test_behavior_score_decomposes_correct_wrong_and_unparseable_outputs() -> None:
