@@ -258,6 +258,57 @@ def test_v3_example_loads_exact_panel_groups_and_boundaries() -> None:
     assert normalized["scientific_boundary"]["results_declared"] is False
 
 
+def test_v3_execution_fails_before_legacy_evidence_or_output_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+
+    spec_path = tmp_path / "v3.yaml"
+    _write_v3(spec_path)
+    out_dir = tmp_path / "out"
+    legacy_calls: list[str] = []
+
+    def unexpected_legacy_call(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        legacy_calls.append("called")
+        raise AssertionError("legacy evidence/report path was called")
+
+    monkeypatch.setattr(runner, "_inspect_production_evidence", unexpected_legacy_call)
+    monkeypatch.setattr(runner, "write_prompt_control_outputs", unexpected_legacy_call)
+    monkeypatch.setattr(runner, "scan_prompt_control_outputs", unexpected_legacy_call)
+
+    with pytest.raises(RuntimeError, match="production_training executor is not configured"):
+        runner.run_prompt_control_diagnosis(spec_path, out_dir)
+
+    assert legacy_calls == []
+    assert not out_dir.exists() or not any(out_dir.iterdir())
+
+
+def test_v3_rejects_boolean_inside_numeric_protocol_sequence(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_runner import load_prompt_control_spec
+
+    path = tmp_path / "boolean-rank.yaml"
+    text = V3_TEXT.replace(
+        "  rank_grid: 1, 2, 4, 8, 16, 32",
+        "  rank_grid:\n    - true\n    - 2\n    - 4\n    - 8\n    - 16\n    - 32",
+    )
+    _write_v3(path, text)
+
+    with pytest.raises(ValueError, match=r"cf_ped\.rank_grid.*boolean"):
+        load_prompt_control_spec(path)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "raw_value",
+    ([True, 2], "true, 2"),
+)
+def test_numeric_sequence_parser_rejects_boolean_tokens(raw_value: object) -> None:
+    from promptcontrollab.prompt_control_schema import _protocol_number_tuple
+
+    with pytest.raises(ValueError, match="boolean"):
+        _protocol_number_tuple(raw_value, "test.sequence")
+
+
 def test_v3_normalization_preserves_every_frozen_group_value(tmp_path: Path) -> None:
     from promptcontrollab.prompt_control_runner import load_prompt_control_spec
 

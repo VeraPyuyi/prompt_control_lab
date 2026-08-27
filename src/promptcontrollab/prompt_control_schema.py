@@ -906,14 +906,20 @@ def _validate_frozen_v3_values(payload: Mapping[str, object]) -> None:
 
 
 def _protocol_number_tuple(value: object, location: str) -> tuple[float, ...]:
+    raw_items: list[object]
     if isinstance(value, str):
         raw_items = [item.strip() for item in value.split(",") if item.strip()]
     elif isinstance(value, list):
         raw_items = value
     else:
         raise ValueError(f"{location} must be a list or comma-separated string")
+    if any(
+        isinstance(item, bool) or (isinstance(item, str) and item.lower() in {"true", "false"})
+        for item in raw_items
+    ):
+        raise ValueError(f"{location} must not contain boolean values")
     try:
-        numbers = tuple(float(item) for item in raw_items)
+        numbers = tuple(float(cast(str | int | float, item)) for item in raw_items)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{location} must contain only numbers") from exc
     if not numbers or not all(math.isfinite(number) for number in numbers):

@@ -175,6 +175,23 @@ def test_v2_rejects_near_but_distinct_shared_capacity_number(tmp_path: Path) -> 
         load_prompt_control_spec(path)
 
 
+def test_v2_rejects_boolean_inside_numeric_protocol_sequence(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_runner import load_prompt_control_spec
+
+    path = tmp_path / "boolean-rank.yaml"
+    _write_v2(path)
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "  rank_grid: 1, 2, 4, 8, 16, 32",
+            "  rank_grid:\n    - true\n    - 2\n    - 4\n    - 8\n    - 16\n    - 32",
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"cf_ped\.rank_grid.*boolean"):
+        load_prompt_control_spec(path)
+
+
 @pytest.mark.parametrize(
     "field_name",
     [

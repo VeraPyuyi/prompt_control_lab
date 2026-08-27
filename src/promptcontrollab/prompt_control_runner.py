@@ -547,6 +547,8 @@ def run_prompt_control_diagnosis(
     """Run the paper entrypoint, degrading safely when production evidence is absent."""
 
     spec = load_prompt_control_spec(spec_path)
+    if spec.schema == PROMPT_CONTROL_SPEC_V3:
+        raise RuntimeError("production_training executor is not configured")
     if spec.execution_mode in {"pilot_smoke", "pilot_training"}:
         worker_context = resolve_pilot_worker_context(spec)
         if worker_context is None and _uses_shared_capacity(spec):
