@@ -72,6 +72,12 @@ _TRANSITIONS = {
 }
 
 
+def evidence_writer_lock_path(root: Path) -> Path:
+    """Return the one canonical lock path for an evidence root."""
+
+    return root.parent / f".{root.name}.writer.lock"
+
+
 class PromptControlEvidenceStore:
     """One-writer evidence store with deterministic, idempotent recovery APIs."""
 
@@ -358,6 +364,35 @@ class PromptControlEvidenceStore:
                         f"records.jsonl line {line_number} must be a JSON object"
                     )
                 self._validate_record_model(cast(JsonDict, record))
+
+    def read_records(self) -> tuple[JsonDict, ...]:
+        """Read and validate the finite JSONL record stream."""
+
+        records: list[JsonDict] = []
+        for line_number, line in enumerate(
+            self.records_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            if not line.strip():
+                continue
+            try:
+                value: Any = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"records.jsonl line {line_number} is invalid JSON"
+                ) from exc
+            if not isinstance(value, dict):
+                raise ValueError(
+                    f"records.jsonl line {line_number} must be a JSON object"
+                )
+            record = _json_object(cast(Mapping[str, object], value))
+            self._validate_record_model(record)
+            records.append(record)
+        return tuple(records)
+
+    def run_states(self) -> tuple[RunState, ...]:
+        """Return validated run states without mutating recovery state."""
+
+        return self._states()
 
     def _validate_record_model(self, record: Mapping[str, object]) -> None:
         if self.assigned_model_id is None:
