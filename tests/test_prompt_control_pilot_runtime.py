@@ -1,0 +1,877 @@
+from __future__ import annotations
+
+import importlib
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import pytest
+
+if TYPE_CHECKING:
+    from promptcontrollab.prompt_control_pilot_runtime import GpuReading, SharedGpuLease
+
+
+def _reading(
+    index: int = 1,
+    *,
+    memory: int = 0,
+    gpu_util: int = 0,
+    memory_util: int = 0,
+    processes: tuple[str, ...] = (),
+    mps: str = "disabled",
+    mig: str = "disabled",
+    total_memory_mib: int = 0,
+    free_memory_mib: int = 0,
+    external_memory_mib: int = 0,
+    compute_mode: str = "unknown",
+    health: str = "unknown",
+) -> GpuReading:
+    from promptcontrollab.prompt_control_pilot_runtime import GpuReading
+
+    return GpuReading(
+        index=index,
+        memory_used_mib=memory,
+        gpu_util_percent=gpu_util,
+        memory_util_percent=memory_util,
+        compute_processes=processes,
+        mps_mode=mps,
+        mig_mode=mig,
+        total_memory_mib=total_memory_mib,
+        free_memory_mib=free_memory_mib,
+        external_memory_mib=external_memory_mib,
+        compute_mode=compute_mode,
+        health=health,
+    )
+
+
+def _shared_ready_reading(
+    index: int = 0,
+    *,
+    free_memory_mib: int = 65536,
+    external_memory_mib: int = 8192,
+    processes: tuple[str, ...] = ("tenant-a",),
+    gpu_util: int = 20,
+    memory_util: int = 10,
+    mps: str = "disabled",
+    mig: str = "disabled",
+    compute_mode: str = "default",
+    health: str = "ok",
+) -> GpuReading:
+    used_memory_mib = max(8192, external_memory_mib)
+    return _reading(
+        index=index,
+        memory=used_memory_mib,
+        gpu_util=gpu_util,
+        memory_util=memory_util,
+        processes=processes,
+        mps=mps,
+        mig=mig,
+        total_memory_mib=used_memory_mib + free_memory_mib,
+        free_memory_mib=free_memory_mib,
+        external_memory_mib=external_memory_mib,
+        compute_mode=compute_mode,
+        health=health,
+    )
+
+
+def test_gpu_reading_keeps_legacy_construction_and_validates_enriched_memory() -> None:
+    legacy = _reading(memory=17)
+
+    assert legacy.total_memory_mib == 0
+    assert legacy.free_memory_mib == 0
+    assert legacy.external_memory_mib == 0
+    assert legacy.compute_mode == "unknown"
+    assert legacy.health == "unknown"
+
+    enriched = _reading(
+        memory=20,
+        total_memory_mib=100,
+        free_memory_mib=80,
+        external_memory_mib=12,
+        compute_mode="default",
+        health="ok",
+    )
+    assert enriched.total_memory_mib == enriched.memory_used_mib + enriched.free_memory_mib
+
+    with pytest.raises(ValueError, match=r"total.*used.*free"):
+        _reading(memory=20, total_memory_mib=100, free_memory_mib=79)
+    with pytest.raises(ValueError, match="external_memory_mib"):
+        _reading(
+            memory=20,
+            total_memory_mib=100,
+            free_memory_mib=80,
+            external_memory_mib=21,
+        )
+    with pytest.raises(ValueError, match="integers"):
+        _reading(total_memory_mib=True)
+    with pytest.raises(ValueError, match="integers"):
+        _reading(free_memory_mib=False)
+    with pytest.raises(ValueError, match="integers"):
+        _reading(memory=True, total_memory_mib=1)
+
+
+def test_system_gpu_snapshot_aggregates_external_memory_and_excludes_this_process() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import system_gpu_snapshot
+
+    responses = iter(
+        (
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=(
+                    "0, GPU-a, 100, 40, 60, 30, 25, Disabled, Default\n"
+                    "1, GPU-b, 200, 7, 193, 5, 4, N/A, Default\n"
+                ),
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=(
+                    "GPU-a, 111, tenant, 10\n"
+                    "GPU-a, 222, this-process, 20\n"
+                    "GPU-b, 333, other, 7\n"
+                ),
+                stderr="",
+            ),
+        )
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return next(responses)
+
+    readings = system_gpu_snapshot(
+        run=run,
+        current_pid=222,
+        mps_mode="disabled",
+    )
+
+    assert len(commands) == 2
+    assert "memory.total" in commands[0][1]
+    assert "memory.free" in commands[0][1]
+    assert "compute_mode" in commands[0][1]
+    assert "used_memory" in commands[1][1]
+    assert readings[0] == _reading(
+        index=0,
+        memory=40,
+        gpu_util=30,
+        memory_util=25,
+        processes=("111:tenant",),
+        mps="disabled",
+        mig="disabled",
+        total_memory_mib=100,
+        free_memory_mib=60,
+        external_memory_mib=10,
+        compute_mode="default",
+        health="ok",
+    )
+    assert readings[1].external_memory_mib == 7
+    assert readings[1].compute_processes == ("333:other",)
+
+
+@pytest.mark.parametrize(
+    ("gpu_output", "process_output", "process_returncode"),
+    [
+        ("0, GPU-a, 100, 40, 59, 0, 0, Disabled, Default\n", "", 0),
+        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Unknown\n", "", 0),
+        (
+            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n",
+            "GPU-a, 111, tenant, N/A\n",
+            0,
+        ),
+        (
+            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n",
+            "GPU-missing, 111, tenant, 10\n",
+            0,
+        ),
+        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n", "", 1),
+    ],
+)
+def test_system_gpu_snapshot_fails_closed_on_incomplete_or_unknown_telemetry(
+    gpu_output: str,
+    process_output: str,
+    process_returncode: int,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import system_gpu_snapshot
+
+    responses = iter(
+        (
+            subprocess.CompletedProcess([], 0, gpu_output, ""),
+            subprocess.CompletedProcess([], process_returncode, process_output, "failed"),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="GPU telemetry"):
+        system_gpu_snapshot(
+            run=lambda *_args, **_kwargs: next(responses),
+            current_pid=222,
+            mps_mode="disabled",
+        )
+
+
+def test_enriched_gpu_reading_converts_explicitly_without_serializing_handles() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import to_shared_gpu_reading
+
+    private_handle = "111:private-tenant"
+    reading = _reading(
+        index=3,
+        memory=40,
+        gpu_util=30,
+        memory_util=25,
+        processes=(private_handle,),
+        total_memory_mib=100,
+        free_memory_mib=60,
+        external_memory_mib=10,
+        compute_mode="default",
+        health="ok",
+    )
+
+    shared = to_shared_gpu_reading(reading, pcl_lease_held=True)
+
+    assert shared.index == 3
+    assert shared.external_process_handles == frozenset({private_handle})
+    assert shared.pcl_lease_held is True
+    assert private_handle not in repr(reading)
+    assert private_handle not in repr(shared)
+    assert not hasattr(reading, "to_dict")
+
+
+def test_shared_admission_polls_fixed_deadlines_and_returns_ranked_candidates() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    sleeps: list[float] = []
+    readings = (
+        _shared_ready_reading(index=0, free_memory_mib=65000, gpu_util=5),
+        _shared_ready_reading(index=1, free_memory_mib=66000, gpu_util=20),
+        _shared_ready_reading(index=2, free_memory_mib=66000, gpu_util=10),
+        _shared_ready_reading(index=3, free_memory_mib=64000, gpu_util=1),
+    )
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        clock[0] += 2.0
+        return readings
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    admissions = wait_for_shared_gpu_admissions(
+        snapshot=snapshot,
+        monotonic=monotonic,
+        sleep=sleep,
+        total_deadline_seconds=15,
+        policy=SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5),
+    )
+
+    assert [admission.gpu_index for admission in admissions] == [2, 1, 0]
+    assert admissions[0].admitted_at == 12.0
+    assert sleeps == [3.0, 3.0]
+    assert clock[0] == 12.0
+
+
+def test_shared_admission_uses_live_lease_callback_and_times_out_fail_closed() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    policy = SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    admissions = wait_for_shared_gpu_admissions(
+        snapshot=lambda: (_shared_ready_reading(),),
+        monotonic=lambda: clock[0],
+        sleep=sleep,
+        total_deadline_seconds=25,
+        policy=policy,
+        lease_held=lambda _index: clock[0] == 5.0,
+    )
+
+    assert admissions[0].admitted_at == 20.0
+
+    timed_out_clock = [0.0]
+    with pytest.raises(TimeoutError, match="shared GPU"):
+        wait_for_shared_gpu_admissions(
+            snapshot=lambda: (_shared_ready_reading(),),
+            monotonic=lambda: timed_out_clock[0],
+            sleep=lambda seconds: timed_out_clock.__setitem__(
+                0, timed_out_clock[0] + seconds
+            ),
+            total_deadline_seconds=9,
+            policy=policy,
+        )
+
+
+def test_shared_lease_rechecks_stable_cotenant_under_queue_and_gpu_locks(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshot_calls = [0]
+    queue_path = tmp_path / "host-queue.lock"
+    gpu_path = tmp_path / "gpu-0.lock"
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshot_calls[0] += 1
+        if snapshot_calls[0] < 3:
+            with ExclusiveFileLock(queue_path):
+                pass
+        else:
+            with pytest.raises(RuntimeError, match="already held"):
+                ExclusiveFileLock(queue_path).acquire()
+            with pytest.raises(RuntimeError, match="already held"):
+                ExclusiveFileLock(gpu_path).acquire()
+        return (_shared_ready_reading(),)
+
+    lease = acquire_shared_gpu_lease(
+        lock_root=tmp_path,
+        snapshot=snapshot,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        total_deadline_seconds=2,
+        policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+    )
+
+    assert snapshot_calls[0] == 3
+    assert lease.gpu_index == 0
+    assert lease.memory_cap_mib == 45056
+    assert lease.environment == {"CUDA_VISIBLE_DEVICES": "0"}
+    assert lease.admission.baseline_external_process_handles == frozenset({"tenant-a"})
+    lease.lock.release()
+    with ExclusiveFileLock(gpu_path):
+        pass
+
+
+@pytest.mark.parametrize(
+    "changed_reading",
+    [
+        _shared_ready_reading(processes=("tenant-b",)),
+        _shared_ready_reading(external_memory_mib=8192 + 2049),
+        _shared_ready_reading(free_memory_mib=57343),
+        _shared_ready_reading(gpu_util=71),
+        _shared_ready_reading(compute_mode="exclusive_process"),
+        _shared_ready_reading(health="degraded"),
+    ],
+)
+def test_shared_lease_atomic_recheck_fails_closed_and_releases_lock(
+    tmp_path: Path,
+    changed_reading: GpuReading,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        ExternalGpuJob,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    samples = iter(
+        (
+            (_shared_ready_reading(),),
+            (_shared_ready_reading(),),
+            (changed_reading,),
+        )
+    )
+
+    with pytest.raises(ExternalGpuJob, match="shared GPU changed"):
+        acquire_shared_gpu_lease(
+            lock_root=tmp_path,
+            snapshot=lambda: next(samples),
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+        )
+
+    with ExclusiveFileLock(tmp_path / "gpu-0.lock"):
+        pass
+
+
+def test_shared_lease_recheck_rejects_a_smaller_current_process_cap(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExternalGpuJob,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    policy = SharedGpuPolicy(
+        admission_window_seconds=1,
+        poll_seconds=1,
+        minimum_free_memory_mib=50000,
+        reserve_memory_mib=10000,
+    )
+    admitted = _shared_ready_reading(free_memory_mib=70000)
+    smaller_cap = _shared_ready_reading(free_memory_mib=55000)
+    samples = iter(((admitted,), (admitted,), (smaller_cap,)))
+    clock = [0.0]
+
+    with pytest.raises(ExternalGpuJob, match="shared GPU changed"):
+        acquire_shared_gpu_lease(
+            lock_root=tmp_path,
+            snapshot=lambda: next(samples),
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=policy,
+        )
+
+
+def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import acquire_shared_gpu_lease
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    policy = SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1)
+    readings = (_shared_ready_reading(index=0), _shared_ready_reading(index=1))
+
+    def acquire_one(_: int) -> SharedGpuLease:
+        clock = [0.0]
+        return acquire_shared_gpu_lease(
+            lock_root=tmp_path,
+            snapshot=lambda: readings,
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=policy,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leases = tuple(pool.map(acquire_one, range(2)))
+    try:
+        assert {lease.gpu_index for lease in leases} == {0, 1}
+    finally:
+        for lease in leases:
+            lease.lock.release()
+
+
+def test_lost_shared_lease_race_cannot_launch(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        ExternalGpuJob,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    calls = [0]
+    competing_lock = ExclusiveFileLock(tmp_path / "gpu-0.lock")
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        calls[0] += 1
+        if calls[0] == 2:
+            competing_lock.acquire()
+        return (_shared_ready_reading(),)
+
+    try:
+        with pytest.raises(ExternalGpuJob, match="lease"):
+            acquire_shared_gpu_lease(
+                lock_root=tmp_path,
+                snapshot=snapshot,
+                monotonic=lambda: clock[0],
+                sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+                total_deadline_seconds=2,
+                policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+                lease_held=lambda _index: False,
+            )
+    finally:
+        competing_lock.release()
+
+
+def test_multi_lease_partial_recheck_failure_releases_every_lock(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        ExternalGpuJob,
+        acquire_shared_gpu_leases,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    stable = (_shared_ready_reading(index=0), _shared_ready_reading(index=1))
+    changed = (
+        _shared_ready_reading(index=0),
+        _shared_ready_reading(index=1, processes=("new-tenant",)),
+    )
+    samples = iter((stable, stable, changed))
+    clock = [0.0]
+
+    with pytest.raises(ExternalGpuJob, match="shared GPU changed"):
+        acquire_shared_gpu_leases(
+            lock_root=tmp_path,
+            snapshot=lambda: next(samples),
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+            requested=2,
+        )
+
+    with ExclusiveFileLock(tmp_path / "gpu-0.lock"), ExclusiveFileLock(
+        tmp_path / "gpu-1.lock"
+    ):
+        pass
+
+
+def test_stale_gpu_lock_file_is_recovered_before_shared_admission(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import acquire_shared_gpu_lease
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    (tmp_path / "gpu-0.lock").write_text("99999999", encoding="ascii")
+    clock = [0.0]
+    lease = acquire_shared_gpu_lease(
+        lock_root=tmp_path,
+        snapshot=lambda: (_shared_ready_reading(),),
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        total_deadline_seconds=2,
+        policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+    )
+    lease.lock.release()
+
+
+def test_process_memory_cap_sets_before_readback_and_accepts_small_numeric_noise() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import apply_process_memory_cap
+
+    calls: list[tuple[str, float | None]] = []
+
+    def setter(fraction: float) -> None:
+        calls.append(("set", fraction))
+
+    def reader() -> float:
+        calls.append(("read", None))
+        return 0.5000000000001
+
+    fraction = apply_process_memory_cap(80000, 40000, setter, reader)
+
+    assert fraction == 0.5
+    assert calls == [("set", 0.5), ("read", None)]
+
+
+@pytest.mark.parametrize(
+    ("total_memory_mib", "cap_mib"),
+    [(0, 1), (100, 0), (100, 101), (True, 1), (100, float("nan"))],
+)
+def test_process_memory_cap_rejects_invalid_inputs(
+    total_memory_mib: float,
+    cap_mib: float,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import apply_process_memory_cap
+
+    with pytest.raises(ValueError, match="memory"):
+        apply_process_memory_cap(
+            total_memory_mib=total_memory_mib,
+            cap_mib=cap_mib,
+            setter=lambda _fraction: None,
+            reader=lambda: 0.5,
+        )
+
+
+@pytest.mark.parametrize("readback", [None, 0.49, float("nan"), True])
+def test_process_memory_cap_fails_when_readback_is_unavailable_or_mismatched(
+    readback: object,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import apply_process_memory_cap
+
+    with pytest.raises(RuntimeError, match="memory cap"):
+        apply_process_memory_cap(
+            total_memory_mib=100,
+            cap_mib=50,
+            setter=lambda _fraction: None,
+            reader=lambda: readback,
+        )
+
+
+def test_torch_memory_cap_uses_public_setter_and_getter_on_visible_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    calls: list[tuple[str, float | int]] = []
+    state = [0.0]
+
+    def setter(fraction: float, *, device: int) -> None:
+        calls.append(("set", fraction))
+        calls.append(("device", device))
+        state[0] = fraction
+
+    def reader(*, device: int) -> float:
+        calls.append(("read-device", device))
+        return state[0]
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            set_per_process_memory_fraction=setter,
+            get_per_process_memory_fraction=reader,
+        )
+    )
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_torch)
+
+    assert (
+        runtime.apply_torch_process_memory_cap(
+            total_memory_mib=80000,
+            cap_mib=40000,
+            device=0,
+        )
+        == 0.5
+    )
+    assert calls == [("set", 0.5), ("device", 0), ("read-device", 0)]
+
+
+def test_torch_memory_cap_accepts_public_setter_ack_when_getter_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    calls: list[tuple[float, int]] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            set_per_process_memory_fraction=lambda fraction, *, device: calls.append(
+                (fraction, device)
+            )
+        )
+    )
+    monkeypatch.setattr(importlib, "import_module", lambda name: fake_torch)
+
+    assert (
+        runtime.apply_torch_process_memory_cap(
+            total_memory_mib=80000,
+            cap_mib=40000,
+            device=0,
+        )
+        == 0.5
+    )
+    assert calls == [(0.5, 0)]
+
+
+def test_persistent_gpu_budget_meters_add_each_workers_elapsed_time(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+    )
+
+    path = tmp_path / "evidence" / "runtime_budget.json"
+
+    def meter_worker(_: int) -> None:
+        clock = [0.0]
+        meter = PersistentGpuBudgetMeter(
+            PersistentGpuBudgetLedger(path),
+            monotonic=lambda: clock[0],
+        )
+        meter.start()
+        clock[0] = 10.0
+        meter.checkpoint()
+        clock[0] = 15.0
+        meter.close()
+        meter.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tuple(pool.map(meter_worker, range(8)))
+
+    assert PersistentGpuBudgetLedger(path).read_completed_seconds() == 120.0
+
+
+def test_persistent_gpu_budget_meter_rejects_backwards_clock_and_double_charge(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+    )
+
+    ledger = PersistentGpuBudgetLedger(tmp_path / "runtime_budget.json")
+    clock = [10.0]
+    meter = PersistentGpuBudgetMeter(ledger, monotonic=lambda: clock[0])
+    meter.start()
+
+    clock[0] = 9.0
+    with pytest.raises(RuntimeError, match="monotonic"):
+        meter.checkpoint()
+    assert ledger.read_completed_seconds() == 0.0
+
+    clock[0] = 12.0
+    assert meter.checkpoint() == 2.0
+    clock[0] = 15.0
+    assert meter.close() == 5.0
+    assert meter.close() == 5.0
+    assert ledger.read_completed_seconds() == 5.0
+    with pytest.raises(RuntimeError, match="closed"):
+        meter.checkpoint()
+
+
+def test_persistent_gpu_budget_meter_start_checks_ceiling_and_state_boundaries(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_TOTAL_GPU_SECONDS,
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+    )
+
+    ledger = PersistentGpuBudgetLedger(tmp_path / "runtime_budget.json")
+    ledger.add_completed_seconds(FROZEN_TOTAL_GPU_SECONDS)
+    meter = PersistentGpuBudgetMeter(ledger, monotonic=lambda: 0.0)
+    with pytest.raises(RuntimeError, match="72 GPU-hour"):
+        meter.start()
+
+    fresh = PersistentGpuBudgetMeter(
+        PersistentGpuBudgetLedger(tmp_path / "fresh_budget.json"),
+        monotonic=lambda: 0.0,
+    )
+    with pytest.raises(RuntimeError, match="started"):
+        fresh.checkpoint()
+    fresh.start()
+    with pytest.raises(RuntimeError, match="already started"):
+        fresh.start()
+
+
+def test_frozen_gpu_policy_rejects_processes_limits_and_unknown_modes() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_GPU_POLICY,
+        gpu_is_idle,
+    )
+
+    assert FROZEN_GPU_POLICY.idle_seconds == 600
+    assert FROZEN_GPU_POLICY.poll_seconds == 60
+    assert FROZEN_GPU_POLICY.max_memory_mib == 2048
+    assert FROZEN_GPU_POLICY.max_util_percent == 5
+    assert gpu_is_idle(_reading())
+    assert not gpu_is_idle(_reading(processes=("external",)))
+    assert not gpu_is_idle(_reading(memory=2049))
+    assert not gpu_is_idle(_reading(gpu_util=6))
+    assert not gpu_is_idle(_reading(memory_util=6))
+    assert not gpu_is_idle(_reading(mps="unknown"))
+    assert not gpu_is_idle(_reading(mig="unknown"))
+
+
+def test_host_capacity_requires_memory_disk_and_twice_estimate() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import HostCapacity, host_is_ready
+
+    assert host_is_ready(HostCapacity(available_memory_gib=64, free_disk_gib=200), 100)
+    assert not host_is_ready(HostCapacity(available_memory_gib=63.9, free_disk_gib=500), 100)
+    assert not host_is_ready(HostCapacity(available_memory_gib=64, free_disk_gib=199.9), 100)
+    assert not host_is_ready(HostCapacity(available_memory_gib=64, free_disk_gib=99), 10)
+
+
+def test_idle_window_is_continuous_and_uses_injected_clock() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import wait_for_idle_gpu
+
+    clock = [0.0]
+    samples = iter([_reading(), _reading(processes=("other",)), *[_reading()] * 11])
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    selected = wait_for_idle_gpu(
+        snapshot=lambda: (next(samples),),
+        monotonic=monotonic,
+        sleep=sleep,
+        total_deadline_seconds=1300,
+    )
+
+    assert selected == 1
+    # The busy sample resets the window; ten full minutes start at t=120.
+    assert clock[0] == 720
+
+
+def test_scheduler_is_preferred_and_file_lease_prevents_gpu_competition(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        detect_scheduler,
+    )
+
+    assert detect_scheduler(lambda command: command == "srun") == "srun"
+    path = tmp_path / "gpu-1.lock"
+    with (
+        ExclusiveFileLock(path),
+        pytest.raises(RuntimeError, match="already held"),
+        ExclusiveFileLock(path),
+    ):
+        pass
+    with ExclusiveFileLock(path):
+        assert path.exists()
+
+    path.write_text("99999999", encoding="ascii")
+    with ExclusiveFileLock(path):
+        assert path.exists()
+
+
+def test_budget_and_retry_are_frozen() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import PilotBudget
+
+    budget = PilotBudget()
+    assert budget.per_job_hours == 8
+    assert budget.total_gpu_hours == 72
+    assert budget.max_retries == 1
+    assert budget.can_start(elapsed_gpu_hours=71.9)
+    assert not budget.can_start(elapsed_gpu_hours=72)
+    assert budget.can_retry(attempts_already_run=1)
+    assert not budget.can_retry(attempts_already_run=2)
+
+
+def test_preemption_never_calls_a_kill_function() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExternalGpuJob,
+        raise_if_preempted,
+    )
+
+    killed: list[str] = []
+    with pytest.raises(ExternalGpuJob):
+        raise_if_preempted(_reading(processes=("external",)), kill=lambda pid: killed.append(pid))
+    assert killed == []
+
+
+def test_persistent_gpu_budget_recovers_and_rejects_exhausted_total(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_TOTAL_GPU_SECONDS,
+        PersistentGpuBudgetLedger,
+    )
+
+    path = tmp_path / "evidence" / "runtime_budget.json"
+    first = PersistentGpuBudgetLedger(path)
+    assert first.read_completed_seconds() == 0.0
+    assert first.add_completed_seconds(10.0) == 10.0
+
+    recovered = PersistentGpuBudgetLedger(path)
+    assert recovered.read_completed_seconds() == 10.0
+    recovered.add_completed_seconds(FROZEN_TOTAL_GPU_SECONDS - 10.0)
+    with pytest.raises(RuntimeError, match="72 GPU-hour"):
+        recovered.ensure_can_start()
+
+
+def test_persistent_gpu_budget_serializes_concurrent_updates(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import PersistentGpuBudgetLedger
+
+    path = tmp_path / "evidence" / "runtime_budget.json"
+
+    def add_one(_: int) -> float:
+        return PersistentGpuBudgetLedger(path).add_completed_seconds(1.0)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tuple(pool.map(add_one, range(24)))
+
+    assert PersistentGpuBudgetLedger(path).read_completed_seconds() == 24.0
