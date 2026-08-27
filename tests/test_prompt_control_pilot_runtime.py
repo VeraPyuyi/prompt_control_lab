@@ -686,10 +686,16 @@ def test_insufficient_shared_candidates_fail_only_at_deadline_without_locks(
     from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
 
     clock = [0.0]
+    snapshots = [0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshots[0] += 1
+        return (_shared_ready_reading(index=0),)
+
     with pytest.raises(TimeoutError, match="shared GPU"):
         acquire_shared_gpu_leases(
             lock_root=tmp_path,
-            snapshot=lambda: (_shared_ready_reading(index=0),),
+            snapshot=snapshot,
             monotonic=lambda: clock[0],
             sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
             total_deadline_seconds=20,
@@ -698,10 +704,72 @@ def test_insufficient_shared_candidates_fail_only_at_deadline_without_locks(
         )
 
     assert clock[0] == 20.0
+    assert snapshots[0] == 5
     with ExclusiveFileLock(tmp_path / "host-queue.lock"), ExclusiveFileLock(
         tmp_path / "gpu-0.lock"
     ):
         pass
+
+
+def test_non_aligned_shared_deadline_is_observed_before_timeout_without_locks(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        acquire_shared_gpu_leases,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshots = [0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshots[0] += 1
+        return (_shared_ready_reading(index=0),)
+
+    with pytest.raises(TimeoutError, match="shared GPU"):
+        acquire_shared_gpu_leases(
+            lock_root=tmp_path,
+            snapshot=snapshot,
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=12,
+            policy=SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5),
+            requested=2,
+        )
+
+    assert clock[0] == 12.0
+    assert snapshots[0] == 4
+    with ExclusiveFileLock(tmp_path / "host-queue.lock"), ExclusiveFileLock(
+        tmp_path / "gpu-0.lock"
+    ):
+        pass
+
+
+def test_candidate_can_mature_on_non_aligned_final_observation() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshots = [0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshots[0] += 1
+        return (_shared_ready_reading(index=0),)
+
+    admissions = wait_for_shared_gpu_admissions(
+        snapshot=snapshot,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        total_deadline_seconds=12,
+        policy=SharedGpuPolicy(admission_window_seconds=12, poll_seconds=5),
+    )
+
+    assert admissions[0].admitted_at == 12.0
+    assert clock[0] == 12.0
+    assert snapshots[0] == 4
 
 
 def test_process_memory_cap_sets_before_readback_and_accepts_small_numeric_noise() -> None:

@@ -562,9 +562,12 @@ def wait_for_shared_gpu_admissions(
             return admissions
 
         previous_clock = observed_at
-        poll_deadline += float(policy.poll_seconds)
-        while poll_deadline < observed_at:
-            poll_deadline += float(policy.poll_seconds)
+        if observed_at >= final_deadline:
+            break
+        next_poll_deadline = poll_deadline + float(policy.poll_seconds)
+        while next_poll_deadline < observed_at:
+            next_poll_deadline += float(policy.poll_seconds)
+        poll_deadline = min(next_poll_deadline, final_deadline)
 
     raise TimeoutError("no shared GPU completed the continuous admission window")
 
