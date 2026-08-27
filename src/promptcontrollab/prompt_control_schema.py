@@ -40,10 +40,18 @@ class ExecutionMode(str, Enum):
     DIAGNOSE_ONLY = "diagnose_only"
     PILOT_SMOKE = "pilot_smoke"
     PILOT_TRAINING = "pilot_training"
+    PRODUCTION_TRAINING = "production_training"
 
 
 PROMPT_CONTROL_SPEC_V1 = "prompt_control_lab.prompt_control_experiment.v1"
 PROMPT_CONTROL_SPEC_V2 = "prompt_control_lab.prompt_control_experiment.v2"
+PROMPT_CONTROL_SPEC_V3 = "prompt_control_lab.prompt_control_experiment.v3"
+
+V3_REQUIRED_MODEL_IDS = (
+    "ibm-granite/granite-4.1-8b",
+    "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+)
+V3_CONDITIONAL_MODEL_IDS = ("Qwen/Qwen3.5-9B",)
 
 _V1_FIELDS = {
     "schema",
@@ -229,9 +237,149 @@ _V2_SHARED_CAPACITY_POLICY: dict[str, object] = {
     "maximum_parallel_models": 3,
 }
 
+_V3_ROOT_FIELDS = set(_V2_ROOT_FIELDS)
+_V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
+    "models": {
+        "required_ids": V3_REQUIRED_MODEL_IDS,
+        "conditional_ids": V3_CONDITIONAL_MODEL_IDS,
+        "input_mode": "text_only",
+        "qwen_thinking": "off",
+        "substitution_policy": "none",
+    },
+    "tasks": {"required_tasks": ("ECQA", "MATH-500")},
+    "data": {
+        "split_seed": 20260828,
+        "optimization_items": 128,
+        "optimization_role": "prompt_training_only",
+        "selection_items": 64,
+        "selection_role": "checkpoint_selection_only",
+        "analysis_items": 500,
+        "analysis_role": "scientific_analysis_only",
+        "calibration_items": 200,
+        "calibration_p0_items": 32,
+        "calibration_core_items": 168,
+        "development_items": 100,
+        "fully_heldout_items": 200,
+        "tost_items": 300,
+        "tost_role": "development_plus_fully_heldout",
+    },
+    "training": {
+        "stage_one_seeds": tuple(range(2101, 2109)),
+        "expansion_seeds": tuple(range(2109, 2117)),
+        "prompt_length": 8,
+        "initialization": "distinct_non_special_embeddings",
+        "model_dtype": "bfloat16",
+        "prompt_dtype": "float32",
+        "optimizer": "AdamW",
+        "updates": 100,
+        "learning_rate": 0.1,
+        "weight_decay": 0,
+        "effective_batch_size": 8,
+        "gradient_clip_norm": 1,
+        "checkpoint_steps": tuple(range(0, 101, 10)),
+        "ecqa_generation_limit": 8,
+        "math_generation_limit": 512,
+        "decoding": "greedy",
+    },
+    "cf_ped": {
+        "calibration_random_prompts": 32,
+        "evaluation_random_prompts": 32,
+        "primary_readout": "all_scored_answer_positions",
+        "sensitivity_readout": "pre_answer",
+        "position_pooling": "shared_hidden_observations",
+        "moment_estimator": "uncentered_second_moment",
+        "scale_grid": (0.0025, 0.005, 0.01, 0.02),
+        "scale_selection": "smallest_common_pass",
+        "cross_fitting_folds": 5,
+        "rank_grid": (1, 2, 4, 8, 16, 32),
+        "rank_selection": "one_standard_error_smallest",
+        "integration_orders": (8, 16, 32, 64),
+        "integration_relative_tolerance": 0.01,
+        "integration_near_zero_rule": "1e-6_times_max_one_abs_endpoints",
+        "full_pair_count": 3,
+        "full_pair_selection": "lexicographic",
+        "equivalence_margin_paired_sd": 0.10,
+        "tost_confidence": 0.90,
+        "predictor_features": (
+            "within_first_order",
+            "outside_first_order",
+            "state_norm_start",
+            "state_norm_end",
+            "prompt_norm",
+            "spectral_tail",
+        ),
+        "ridge_alpha_grid": tuple(10.0**power for power in range(-4, 5)),
+        "ridge_selection": "one_standard_error",
+        "baseline_families": ("norm_only", "random_subspace"),
+        "random_subspace_baselines": 32,
+        "random_subspace_aggregation": "per_item_median",
+        "heldout_prediction_relative_error_threshold": 0.10,
+        "required_models": V3_REQUIRED_MODEL_IDS,
+        "required_tasks": ("ECQA", "MATH-500"),
+        "required_model_task_cells": 4,
+    },
+    "routing": {
+        "required_models": V3_REQUIRED_MODEL_IDS,
+        "required_tasks": ("ECQA", "MATH-500"),
+        "p0_items_per_task": 32,
+        "heldout_factorial_items": 128,
+        "arms": ("baseline", "direct_only", "propagated_only", "both"),
+        "direct_definition": "target_path_effect_before_downstream_propagation",
+        "propagated_definition": "downstream_effect_induced_by_target_path",
+        "controls": ("identity", "no_op", "positive", "negative"),
+        "propagated_failure_policy": "disable_causal_routing_language_only",
+    },
+    "repair": {
+        "required_models": V3_REQUIRED_MODEL_IDS,
+        "conditional_models": V3_CONDITIONAL_MODEL_IDS,
+        "tasks": ("ECQA", "MATH-500"),
+        "arms": ("selected", "random", "wrong"),
+        "eligible_pair_selection": "first_eligible_lexicographic",
+        "selected_member_rule": "worse_calibration_behavior_risk",
+        "updates": 25,
+        "learning_rate": 0.03,
+        "batch_size": 8,
+        "initial_auxiliary_gradient_ratio": 0.10,
+        "stage_one_streams": (3101, 3102, 3103, 3104),
+        "expansion_streams": (3105, 3106, 3107, 3108),
+        "compute_matching": "per_arm_equal_updates_batches_and_examples",
+        "selection_loss_noninferiority": "required",
+    },
+    "runtime": {
+        "dtype": "bfloat16",
+        "quantization": "none",
+        "local_only": True,
+        "max_required_workers": 2,
+        "conditional_worker_profiles": 1,
+        "scheduler_first": True,
+        "download_serial": True,
+        "idle_seconds": 600,
+        "poll_seconds": 60,
+        "max_gpu_memory_mib": 2048,
+        "max_util_percent": 5,
+        "require_known_mps_mig": True,
+        "min_host_memory_gib": 64,
+        "min_free_disk_gib": 100,
+        "disk_estimate_multiplier": 2,
+        "per_job_hours": 8,
+        "stage_one_gpu_hours": 320,
+        "total_gpu_hours": 640,
+        "environment_retries": 1,
+        "stop_on_external_job": True,
+        "preemption_policy": "boundary_only",
+        "no_kill": True,
+        "no_auto_migrate": True,
+        "single_writer": True,
+    },
+}
+_V3_GROUP_FIELDS = {
+    name: set(values) | ({"gpu_sharing"} if name == "runtime" else set())
+    for name, values in _V3_FROZEN_GROUP_VALUES.items()
+}
+
 
 def read_prompt_control_spec_yaml(path: Path) -> JsonDict:
-    """Read the deliberately small YAML subset used by protocol v2.
+    """Read the deliberately small YAML subset used by grouped protocols.
 
     Keeping this reader local avoids making a YAML package a core dependency while
     still representing the eight protocol groups as real nested objects.  The only
@@ -246,9 +394,7 @@ def read_prompt_control_spec_yaml(path: Path) -> JsonDict:
     current_group_name: str | None = None
     current_subgroup: dict[str, object] | None = None
     current_list: list[object] | None = None
-    for line_number, raw_line in enumerate(
-        path.read_text(encoding="utf-8").splitlines(), start=1
-    ):
+    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip())]:
             message = f"Tabs are not allowed in protocol indentation at {path}:{line_number}"
             raise ValueError(message)
@@ -328,53 +474,91 @@ def validate_prompt_control_spec_shape(payload: Mapping[str, object]) -> Executi
         if raw_mode != ExecutionMode.DIAGNOSE_ONLY.value:
             raise ValueError("protocol v1 supports execution_mode=diagnose_only only")
         return ExecutionMode.DIAGNOSE_ONLY
-    if schema != PROMPT_CONTROL_SPEC_V2:
+    if schema not in {PROMPT_CONTROL_SPEC_V2, PROMPT_CONTROL_SPEC_V3}:
         msg = (
             f"Expected schema {PROMPT_CONTROL_SPEC_V1!r} or "
-            f"{PROMPT_CONTROL_SPEC_V2!r}, got {schema!r}"
+            f"{PROMPT_CONTROL_SPEC_V2!r} or {PROMPT_CONTROL_SPEC_V3!r}, got {schema!r}"
         )
         raise ValueError(msg)
 
-    _require_exact_fields(payload, _V2_ROOT_FIELDS, "protocol v2")
-    for group_name, allowed_fields in _V2_GROUP_FIELDS.items():
+    if schema == PROMPT_CONTROL_SPEC_V2:
+        _validate_grouped_protocol_shape(
+            payload,
+            root_fields=_V2_ROOT_FIELDS,
+            group_fields=_V2_GROUP_FIELDS,
+            location="protocol v2",
+            runtime_optional_fields=_V2_RUNTIME_OPTIONAL_FIELDS,
+        )
+        runtime = cast(Mapping[str, object], payload["runtime"])
+        if "gpu_sharing" in runtime:
+            _validate_shared_capacity_group(runtime["gpu_sharing"])
+        _validate_frozen_v2_values(payload)
+        raw_mode = payload.get("execution_mode")
+        allowed_modes = (
+            ExecutionMode.DIAGNOSE_ONLY,
+            ExecutionMode.PILOT_SMOKE,
+            ExecutionMode.PILOT_TRAINING,
+        )
+        if raw_mode not in {mode.value for mode in allowed_modes}:
+            choices = ", ".join(mode.value for mode in allowed_modes)
+            raise ValueError(f"execution_mode must be one of: {choices}")
+        evidence_dir = payload.get("evidence_dir")
+        if not isinstance(evidence_dir, str) or not evidence_dir.strip():
+            raise ValueError("evidence_dir must be a non-empty path string")
+        return ExecutionMode(str(raw_mode))
+
+    _validate_grouped_protocol_shape(
+        payload,
+        root_fields=_V3_ROOT_FIELDS,
+        group_fields=_V3_GROUP_FIELDS,
+        location="protocol v3",
+    )
+    runtime = cast(Mapping[str, object], payload["runtime"])
+    _validate_shared_capacity_group(runtime["gpu_sharing"])
+    _validate_frozen_v3_values(payload)
+    if payload.get("execution_mode") != ExecutionMode.PRODUCTION_TRAINING.value:
+        raise ValueError("protocol v3 supports execution_mode=production_training only")
+    evidence_dir = payload.get("evidence_dir")
+    expected_evidence_dir = "/root/pcl_iclr27_minprod_20260828/evidence"
+    if evidence_dir != expected_evidence_dir:
+        raise ValueError(f"evidence_dir must be frozen at {expected_evidence_dir!r}")
+    return ExecutionMode.PRODUCTION_TRAINING
+
+
+def _validate_grouped_protocol_shape(
+    payload: Mapping[str, object],
+    *,
+    root_fields: set[str],
+    group_fields: Mapping[str, set[str]],
+    location: str,
+    runtime_optional_fields: set[str] | None = None,
+) -> None:
+    _require_exact_fields(payload, root_fields, location)
+    for group_name, allowed_fields in group_fields.items():
         raw_group = payload.get(group_name)
         if not isinstance(raw_group, Mapping):
             raise ValueError(f"{group_name} must be an object")
-        optional_fields = _V2_RUNTIME_OPTIONAL_FIELDS if group_name == "runtime" else set()
+        optional_fields = runtime_optional_fields if group_name == "runtime" else None
         _require_exact_fields(
             raw_group,
             allowed_fields,
             f"{group_name} group",
             optional=optional_fields,
         )
-    runtime = cast(Mapping[str, object], payload["runtime"])
-    if "gpu_sharing" in runtime:
-        raw_gpu_sharing = runtime["gpu_sharing"]
-        if not isinstance(raw_gpu_sharing, Mapping):
-            raise ValueError("runtime.gpu_sharing must be an object")
-        _require_exact_fields(
-            raw_gpu_sharing,
-            set(_V2_SHARED_CAPACITY_POLICY),
-            "runtime.gpu_sharing",
-        )
-        _validate_shared_capacity_policy(raw_gpu_sharing)
-    _validate_frozen_v2_values(payload)
-
-    raw_mode = payload.get("execution_mode")
-    try:
-        mode = ExecutionMode(str(raw_mode))
-    except ValueError as exc:
-        choices = ", ".join(item.value for item in ExecutionMode)
-        raise ValueError(f"execution_mode must be one of: {choices}") from exc
-    evidence_dir = payload.get("evidence_dir")
-    if not isinstance(evidence_dir, str) or not evidence_dir.strip():
-        raise ValueError("evidence_dir must be a non-empty path string")
-    return mode
 
 
-def _reject_unknown_fields(
-    value: Mapping[str, object], allowed: set[str], location: str
-) -> None:
+def _validate_shared_capacity_group(raw_value: object) -> None:
+    if not isinstance(raw_value, Mapping):
+        raise ValueError("runtime.gpu_sharing must be an object")
+    _require_exact_fields(
+        raw_value,
+        set(_V2_SHARED_CAPACITY_POLICY),
+        "runtime.gpu_sharing",
+    )
+    _validate_shared_capacity_policy(raw_value)
+
+
+def _reject_unknown_fields(value: Mapping[str, object], allowed: set[str], location: str) -> None:
     unknown = sorted(str(key) for key in set(value) - allowed)
     if unknown:
         raise ValueError(f"{location} has unknown fields: {unknown}")
@@ -655,6 +839,52 @@ def _validate_frozen_v2_values(payload: Mapping[str, object]) -> None:
     ):
         if actual_false is not False:
             raise ValueError(f"{location} must be false")
+
+
+def _validate_frozen_v3_values(payload: Mapping[str, object]) -> None:
+    for group_name, expected_values in _V3_FROZEN_GROUP_VALUES.items():
+        group = cast(Mapping[str, object], payload[group_name])
+        for field_name, expected in expected_values.items():
+            location = f"{group_name}.{field_name}"
+            raw_value = group[field_name]
+            if isinstance(expected, tuple):
+                if expected and isinstance(expected[0], str):
+                    actual_text = _protocol_text_tuple(raw_value, location)
+                    if actual_text != expected:
+                        raise ValueError(f"{location} must be frozen at {expected}")
+                else:
+                    actual_numbers = _protocol_number_tuple(raw_value, location)
+                    expected_numbers = tuple(float(item) for item in expected)
+                    if actual_numbers != expected_numbers:
+                        raise ValueError(f"{location} must be frozen at {expected}")
+                continue
+            if isinstance(expected, bool):
+                if raw_value is not expected:
+                    raise ValueError(f"{location} must be {str(expected).lower()}")
+                continue
+            if isinstance(expected, int | float):
+                if isinstance(raw_value, bool) or not isinstance(raw_value, int | float):
+                    raise ValueError(f"{location} must be numeric")
+                if float(raw_value) != float(expected):
+                    raise ValueError(f"{location} must be frozen at {expected:g}")
+                continue
+            if raw_value != expected:
+                raise ValueError(f"{location} must be frozen at {expected!r}")
+
+    data = cast(Mapping[str, object], payload["data"])
+    calibration_p0_items = cast(int, data["calibration_p0_items"])
+    calibration_core_items = cast(int, data["calibration_core_items"])
+    calibration_items = cast(int, data["calibration_items"])
+    development_items = cast(int, data["development_items"])
+    fully_heldout_items = cast(int, data["fully_heldout_items"])
+    analysis_items = cast(int, data["analysis_items"])
+    tost_items = cast(int, data["tost_items"])
+    if calibration_p0_items + calibration_core_items != calibration_items:
+        raise ValueError("data calibration counts must close exactly")
+    if calibration_items + development_items + fully_heldout_items != analysis_items:
+        raise ValueError("data analysis counts must close exactly")
+    if development_items + fully_heldout_items != tost_items:
+        raise ValueError("data TOST count must equal development plus fully held-out items")
 
 
 def _protocol_number_tuple(value: object, location: str) -> tuple[float, ...]:

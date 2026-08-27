@@ -42,6 +42,9 @@ from promptcontrollab.prompt_control_reporting import (
 )
 from promptcontrollab.prompt_control_schema import (
     PROMPT_CONTROL_SPEC_V2,
+    PROMPT_CONTROL_SPEC_V3,
+    V3_CONDITIONAL_MODEL_IDS,
+    V3_REQUIRED_MODEL_IDS,
     PromptControlRecord,
     PromptControlStatus,
     parse_prompt_control_record,
@@ -64,6 +67,7 @@ OUTPUT_FILENAMES = (
 )
 
 _CURRENT_AS_OF_DATE = "2026-08-26"
+_V3_AS_OF_DATE = "2026-08-28"
 _EXPECTED_MODEL_IDS = tuple(
     model.model_id for model in build_iclr26_model_panel(retrieved_date=_CURRENT_AS_OF_DATE)
 )
@@ -271,31 +275,66 @@ class PromptControlExperimentSpec:
     def protocol_dict(self) -> JsonDict:
         """Return the declared protocol without local path metadata."""
 
-        if self.schema == PROMPT_CONTROL_SPEC_V2:
-            return {
+        if self.schema in {PROMPT_CONTROL_SPEC_V2, PROMPT_CONTROL_SPEC_V3}:
+            required_models = (
+                frozenset(_required_mapping_csv(self.protocol_groups["models"], "required_ids"))
+                if self.schema == PROMPT_CONTROL_SPEC_V3
+                else frozenset()
+            )
+            model_panel = []
+            for model in self.model_panel:
+                model_record: JsonDict = {
+                    "official_model_id": model.model_id,
+                    "official_release": model.official_release,
+                    "released_date": model.released_date,
+                    "retrieved_date": model.retrieved_date,
+                }
+                if self.schema == PROMPT_CONTROL_SPEC_V3:
+                    model_record["protocol_role"] = (
+                        "required" if model.model_id in required_models else "conditional"
+                    )
+                model_panel.append(model_record)
+            grouped_protocol: JsonDict = {
                 "schema": self.schema,
                 "execution_mode": self.execution_mode,
                 "experiment_id": self.experiment_id,
                 "as_of_date": self.as_of_date,
                 "retrieved_date": self.retrieved_date,
-                "model_panel": [
-                    {
-                        "official_model_id": model.model_id,
-                        "official_release": model.official_release,
-                        "released_date": model.released_date,
-                        "retrieved_date": model.retrieved_date,
-                    }
-                    for model in self.model_panel
-                ],
-                "groups": {
-                    name: dict(group) for name, group in self.protocol_groups.items()
-                },
-                "evidence_boundary": (
-                    "White-box Pilot compatibility evidence only; development and fully "
-                    "held-out production evidence are not loaded."
-                ),
-                "design_boundary": assess_equivalence_design(40),
+                "model_panel": model_panel,
+                "groups": {name: dict(group) for name, group in self.protocol_groups.items()},
             }
+            if self.schema == PROMPT_CONTROL_SPEC_V3:
+                grouped_protocol["lifecycle"] = {
+                    "stage_a": {
+                        "scope": "calibration_and_development",
+                        "maximum_scientific_status": "INCONCLUSIVE",
+                    },
+                    "full_budget": {
+                        "required_model_task_cells": 4,
+                        "prediction_gate": "all_pass",
+                        "repair_gate": "all_pass",
+                        "eligible_scientific_status": "SUPPORTED_WITHIN_SCOPE",
+                    },
+                }
+                grouped_protocol["scientific_boundary"] = {
+                    "configuration_only": True,
+                    "results_declared": False,
+                    "support_requires_full_budget": True,
+                    "support_eligibility": (
+                        "all_four_required_model_task_cells_pass_prediction_and_repair"
+                    ),
+                }
+                return grouped_protocol
+            grouped_protocol.update(
+                {
+                    "evidence_boundary": (
+                        "White-box Pilot compatibility evidence only; development and fully "
+                        "held-out production evidence are not loaded."
+                    ),
+                    "design_boundary": assess_equivalence_design(40),
+                }
+            )
+            return grouped_protocol
         protocol: JsonDict = {
             "schema": self.schema,
             "execution_mode": self.execution_mode,
@@ -369,18 +408,24 @@ class _EstimatorEvaluation:
 
 
 def load_prompt_control_spec(path: Path) -> PromptControlExperimentSpec:
-    """Load a closed v1 diagnosis or grouped v2 Pilot protocol."""
+    """Load a closed v1 diagnosis, v2 Pilot, or v3 production protocol."""
 
     payload = read_prompt_control_spec_yaml(path)
     schema = _required_string(payload, "schema")
     execution_mode = validate_prompt_control_spec_shape(payload)
     as_of_date = _required_iso_date(payload, "as_of_date")
-    if as_of_date != _CURRENT_AS_OF_DATE:
-        msg = f"as_of_date must be {_CURRENT_AS_OF_DATE} for the frozen current-model protocol"
+    expected_date = _V3_AS_OF_DATE if schema == PROMPT_CONTROL_SPEC_V3 else _CURRENT_AS_OF_DATE
+    if as_of_date != expected_date:
+        msg = f"as_of_date must be {expected_date} for the frozen current-model protocol"
         raise ValueError(msg)
     retrieved_date = _required_iso_date(payload, "retrieved_date")
+    if schema == PROMPT_CONTROL_SPEC_V3 and retrieved_date != _V3_AS_OF_DATE:
+        raise ValueError(f"retrieved_date must be {_V3_AS_OF_DATE} for protocol v3")
     protocol_groups: dict[str, JsonDict] = {}
-    if schema == PROMPT_CONTROL_SPEC_V2:
+    operating_points: tuple[str, ...]
+    readout_positions: tuple[str, ...]
+    declared_models: tuple[str, ...]
+    if schema in {PROMPT_CONTROL_SPEC_V2, PROMPT_CONTROL_SPEC_V3}:
         group_names = (
             "models",
             "tasks",
@@ -397,18 +442,37 @@ def load_prompt_control_spec(path: Path) -> PromptControlExperimentSpec:
         cf_ped_group = protocol_groups["cf_ped"]
         input_mode = _required_mapping_string(models_group, "input_mode")
         qwen_thinking = _required_mapping_string(models_group, "qwen_thinking")
-        readout_position = _required_mapping_string(cf_ped_group, "readout_position")
-        operating_points = tuple(_required_mapping_csv(cf_ped_group, "operating_points"))
-        calibration_distribution = _required_mapping_string(
-            cf_ped_group, "calibration_distribution"
-        )
-        readout_positions = tuple(_required_mapping_csv(cf_ped_group, "readout_positions"))
-        tail_cumulative_effect_limit = _required_mapping_float(
-            cf_ped_group, "tail_cumulative_effect_limit"
-        )
-        declared_models = tuple(_required_mapping_csv(models_group, "ids"))
-        if declared_models != _PILOT_MODEL_IDS:
-            raise ValueError("models.ids must match the frozen three-model Pilot panel exactly")
+        if schema == PROMPT_CONTROL_SPEC_V3:
+            readout_position = _required_mapping_string(cf_ped_group, "primary_readout")
+            sensitivity_readout = _required_mapping_string(cf_ped_group, "sensitivity_readout")
+            operating_points = ("trained_prompt", "independent_random_prompts")
+            calibration_distribution = "random_soft_prompts"
+            readout_positions = (readout_position, sensitivity_readout)
+            tail_cumulative_effect_limit = _required_mapping_float(
+                cf_ped_group, "equivalence_margin_paired_sd"
+            )
+            required_models = tuple(_required_mapping_csv(models_group, "required_ids"))
+            conditional_models = tuple(_required_mapping_csv(models_group, "conditional_ids"))
+            if required_models != V3_REQUIRED_MODEL_IDS:
+                raise ValueError("models.required_ids must match the frozen required panel exactly")
+            if conditional_models != V3_CONDITIONAL_MODEL_IDS:
+                raise ValueError(
+                    "models.conditional_ids must match the frozen conditional panel exactly"
+                )
+            declared_models = (*required_models, *conditional_models)
+        else:
+            readout_position = _required_mapping_string(cf_ped_group, "readout_position")
+            operating_points = tuple(_required_mapping_csv(cf_ped_group, "operating_points"))
+            calibration_distribution = _required_mapping_string(
+                cf_ped_group, "calibration_distribution"
+            )
+            readout_positions = tuple(_required_mapping_csv(cf_ped_group, "readout_positions"))
+            tail_cumulative_effect_limit = _required_mapping_float(
+                cf_ped_group, "tail_cumulative_effect_limit"
+            )
+            declared_models = tuple(_required_mapping_csv(models_group, "ids"))
+            if declared_models != _PILOT_MODEL_IDS:
+                raise ValueError("models.ids must match the frozen three-model Pilot panel exactly")
         all_models = build_iclr26_model_panel(retrieved_date=retrieved_date)
         by_id = {model.model_id: model for model in all_models}
         model_panel = tuple(by_id[model_id] for model_id in declared_models)
@@ -433,8 +497,11 @@ def load_prompt_control_spec(path: Path) -> PromptControlExperimentSpec:
         raise ValueError("input_mode must be text_only; visual encoders are outside this protocol")
     if qwen_thinking != "off":
         raise ValueError("qwen_thinking must be off for the primary analysis")
-    if readout_position != "pre_answer":
-        raise ValueError("readout_position must be pre_answer for the primary analysis")
+    expected_readout = (
+        "all_scored_answer_positions" if schema == PROMPT_CONTROL_SPEC_V3 else "pre_answer"
+    )
+    if readout_position != expected_readout:
+        raise ValueError(f"readout_position must be {expected_readout} for the primary analysis")
 
     if readout_position not in readout_positions:
         raise ValueError("readout_positions must include the primary pre_answer position")
@@ -444,7 +511,10 @@ def load_prompt_control_spec(path: Path) -> PromptControlExperimentSpec:
     evidence_dir: Path | None = None
     if isinstance(evidence_value, str) and evidence_value.strip():
         candidate = Path(evidence_value)
-        evidence_dir = candidate if candidate.is_absolute() else path.parent / candidate
+        if schema == PROMPT_CONTROL_SPEC_V3 and evidence_value.startswith("/"):
+            evidence_dir = candidate
+        else:
+            evidence_dir = candidate if candidate.is_absolute() else path.parent / candidate
     elif evidence_value not in (None, "", []):
         raise ValueError("production_evidence_dir must be a path string or empty")
 
@@ -518,9 +588,7 @@ def run_prompt_control_diagnosis(
                 "lifecycle_status": result.lifecycle_status,
                 "scientific_status": result.scientific_status,
                 "scientific_validation": False,
-                "reason": (
-                    "Model worker evidence is retained for terminal single-writer merge."
-                ),
+                "reason": ("Model worker evidence is retained for terminal single-writer merge."),
                 "outputs": [],
             }
         return _publish_pilot_outputs(spec, out_dir)
@@ -852,9 +920,7 @@ def _parse_main_gate_evidence(value: Mapping[str, object]) -> MainGateEvidence:
         tail_cumulative_effect_fraction=_optional_mapping_float(
             value, "tail_cumulative_effect_fraction"
         ),
-        tail_cumulative_effect_limit=_optional_mapping_float(
-            value, "tail_cumulative_effect_limit"
-        ),
+        tail_cumulative_effect_limit=_optional_mapping_float(value, "tail_cumulative_effect_limit"),
     )
 
 
@@ -1093,9 +1159,7 @@ def _evaluate_stability_measurements(value: Mapping[str, object]) -> JsonDict:
             ),
             "accuracy_delta": behavior.accuracy_delta,
             "parseability_contribution": behavior.parseability_contribution,
-            "conditional_correctness_contribution": (
-                behavior.conditional_correctness_contribution
-            ),
+            "conditional_correctness_contribution": (behavior.conditional_correctness_contribution),
             "residual": behavior.residual,
         },
     }
@@ -1193,8 +1257,7 @@ def _validate_frozen_coverage(
         for task_id in ("ECQA", "SciQ", "MMLU-Pro", "GPQA Diamond", "MATH-500")
     }
     scale_expected = {
-        ("Qwen/Qwen3.8-27B", task_id): (6, *standard_splits)
-        for task_id in ("MMLU-Pro", "MATH-500")
+        ("Qwen/Qwen3.8-27B", task_id): (6, *standard_splits) for task_id in ("MMLU-Pro", "MATH-500")
     }
     boundary_expected = {
         ("microsoft/Phi-4-mini-flash-reasoning", task_id): (
@@ -1205,9 +1268,7 @@ def _validate_frozen_coverage(
     }
     main_declared = _coverage_cells(value, "main_cells", _MAIN_CELL_FIELDS)
     other_declared = _coverage_cells(value, "scale_cells", _OTHER_CELL_FIELDS)
-    boundary_declared = _coverage_cells(
-        value, "architecture_boundary_cells", _OTHER_CELL_FIELDS
-    )
+    boundary_declared = _coverage_cells(value, "architecture_boundary_cells", _OTHER_CELL_FIELDS)
     if set(main_declared) != set(main_expected):
         missing.append("main_model_task_cells")
     if set(other_declared) != set(scale_expected):
@@ -1475,7 +1536,7 @@ def _apply_robustness_gates(main_claim: JsonDict, robustness: JsonDict) -> JsonD
         value = _optional_json_float(robustness, field_name)
         if value is None:
             missing.append(field_name)
-        elif (value > threshold if above_zero else value >= threshold):
+        elif value > threshold if above_zero else value >= threshold:
             passed.append(field_name)
         else:
             failed.append(field_name)
@@ -1512,17 +1573,11 @@ def _apply_robustness_gates(main_claim: JsonDict, robustness: JsonDict) -> JsonD
     result["missing_evidence"] = list(dict.fromkeys(missing))
     result["robustness_gates"] = robustness
     if current is PromptControlStatus.INVALID:
-        result["rationale"] = (
-            "A required isolation or endpoint-separation gate is invalid.",
-        )
+        result["rationale"] = ("A required isolation or endpoint-separation gate is invalid.",)
     elif current is PromptControlStatus.FALSIFIED and failed:
-        result["rationale"] = (
-            "At least one predeclared robustness or baseline gate failed.",
-        )
+        result["rationale"] = ("At least one predeclared robustness or baseline gate failed.",)
     elif current is PromptControlStatus.INCONCLUSIVE and missing:
-        result["rationale"] = (
-            "Required robustness or comparison evidence is missing.",
-        )
+        result["rationale"] = ("Required robustness or comparison evidence is missing.",)
     return result
 
 
