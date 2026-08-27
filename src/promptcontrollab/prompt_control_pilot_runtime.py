@@ -508,9 +508,18 @@ def wait_for_shared_gpu_admissions(
     total_deadline_seconds: float,
     policy: SharedGpuPolicy = FROZEN_SHARED_GPU_POLICY,
     lease_held: Callable[[int], bool] | None = None,
+    minimum_candidates: int = 1,
 ) -> tuple[SharedAdmission, ...]:
     """Wait for shared-capacity candidates on fixed monotonic poll deadlines."""
 
+    if (
+        isinstance(minimum_candidates, bool)
+        or not isinstance(minimum_candidates, int)
+        or not 1 <= minimum_candidates <= policy.maximum_parallel_models
+    ):
+        raise ValueError(
+            "minimum_candidates must be between one and the shared GPU policy limit"
+        )
     if (
         isinstance(total_deadline_seconds, bool)
         or not isinstance(total_deadline_seconds, int | float)
@@ -549,7 +558,7 @@ def wait_for_shared_gpu_admissions(
         if observed_at > final_deadline:
             break
         admissions = tracker.observe(shared_readings, now=observed_at)
-        if admissions:
+        if len(admissions) >= minimum_candidates:
             return admissions
 
         previous_clock = observed_at
@@ -652,9 +661,8 @@ def acquire_shared_gpu_leases(
         total_deadline_seconds=total_deadline_seconds,
         policy=policy,
         lease_held=live_lease_probe,
+        minimum_candidates=requested,
     )
-    if len(admissions) < requested:
-        raise ExternalGpuJob("too few shared GPU admissions are available for launch")
 
     queue_lock = ExclusiveFileLock(lock_root / "host-queue.lock")
     _acquire_lock_until(
@@ -931,7 +939,8 @@ def system_gpu_snapshot(
             [
                 "nvidia-smi",
                 "--query-gpu=index,uuid,memory.total,memory.used,memory.free,"
-                "utilization.gpu,utilization.memory,mig.mode.current,compute_mode",
+                "utilization.gpu,utilization.memory,mig.mode.current,compute_mode,"
+                "ecc.errors.uncorrected.volatile.total",
                 "--format=csv,noheader,nounits",
             ],
             check=False,
@@ -982,10 +991,10 @@ def _parse_gpu_snapshot(
     if not gpu_rows:
         raise ValueError("GPU query returned no devices")
 
-    devices: dict[str, tuple[int, int, int, int, int, int, str, str]] = {}
+    devices: dict[str, tuple[int, int, int, int, int, int, str, str, str]] = {}
     indices: set[int] = set()
     for row in gpu_rows:
-        if len(row) != 9:
+        if len(row) != 10:
             raise ValueError("GPU query row has unexpected fields")
         index = _telemetry_integer(row[0], "GPU index", minimum=0)
         uuid = row[1]
@@ -998,6 +1007,7 @@ def _parse_gpu_snapshot(
         )
         mig_mode = _normalize_mode(row[7])
         compute_mode = _normalize_compute_mode(row[8])
+        health = _health_from_ecc_errors(row[9])
         if (
             not uuid
             or uuid in devices
@@ -1017,6 +1027,7 @@ def _parse_gpu_snapshot(
             memory_util,
             mig_mode,
             compute_mode,
+            health,
         )
 
     external_memory: dict[str, int] = {uuid: 0 for uuid in devices}
@@ -1045,6 +1056,7 @@ def _parse_gpu_snapshot(
             memory_util,
             mig_mode,
             compute_mode,
+            health,
         ) = values
         readings.append(
             GpuReading(
@@ -1059,7 +1071,7 @@ def _parse_gpu_snapshot(
                 free_memory_mib=free_memory,
                 external_memory_mib=external_memory[uuid],
                 compute_mode=compute_mode,
-                health="ok",
+                health=health,
             )
         )
     return tuple(sorted(readings, key=lambda reading: reading.index))
@@ -1127,3 +1139,11 @@ def _normalize_compute_mode(value: str) -> str:
     if lowered in {"default", "exclusive_process", "exclusive_thread", "prohibited"}:
         return lowered
     return "unknown"
+
+
+def _health_from_ecc_errors(value: str) -> str:
+    normalized = value.strip().casefold().strip("[]").replace("_", " ").replace("-", " ")
+    if normalized in {"n/a", "not supported", "unsupported"}:
+        return "unknown"
+    errors = _telemetry_integer(value, "uncorrected volatile ECC errors", minimum=0)
+    return "ok" if errors == 0 else "degraded"

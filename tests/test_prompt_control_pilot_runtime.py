@@ -121,8 +121,8 @@ def test_system_gpu_snapshot_aggregates_external_memory_and_excludes_this_proces
                 args=[],
                 returncode=0,
                 stdout=(
-                    "0, GPU-a, 100, 40, 60, 30, 25, Disabled, Default\n"
-                    "1, GPU-b, 200, 7, 193, 5, 4, N/A, Default\n"
+                    "0, GPU-a, 100, 40, 60, 30, 25, Disabled, Default, 0\n"
+                    "1, GPU-b, 200, 7, 193, 5, 4, N/A, Default, 0\n"
                 ),
                 stderr="",
             ),
@@ -154,6 +154,7 @@ def test_system_gpu_snapshot_aggregates_external_memory_and_excludes_this_proces
     assert "memory.total" in commands[0][1]
     assert "memory.free" in commands[0][1]
     assert "compute_mode" in commands[0][1]
+    assert "ecc.errors.uncorrected.volatile.total" in commands[0][1]
     assert "used_memory" in commands[1][1]
     assert readings[0] == _reading(
         index=0,
@@ -176,19 +177,19 @@ def test_system_gpu_snapshot_aggregates_external_memory_and_excludes_this_proces
 @pytest.mark.parametrize(
     ("gpu_output", "process_output", "process_returncode"),
     [
-        ("0, GPU-a, 100, 40, 59, 0, 0, Disabled, Default\n", "", 0),
-        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Unknown\n", "", 0),
+        ("0, GPU-a, 100, 40, 59, 0, 0, Disabled, Default, 0\n", "", 0),
+        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Unknown, 0\n", "", 0),
         (
-            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n",
+            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, 0\n",
             "GPU-a, 111, tenant, N/A\n",
             0,
         ),
         (
-            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n",
+            "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, 0\n",
             "GPU-missing, 111, tenant, 10\n",
             0,
         ),
-        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default\n", "", 1),
+        ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, 0\n", "", 1),
     ],
 )
 def test_system_gpu_snapshot_fails_closed_on_incomplete_or_unknown_telemetry(
@@ -202,6 +203,61 @@ def test_system_gpu_snapshot_fails_closed_on_incomplete_or_unknown_telemetry(
         (
             subprocess.CompletedProcess([], 0, gpu_output, ""),
             subprocess.CompletedProcess([], process_returncode, process_output, "failed"),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="GPU telemetry"):
+        system_gpu_snapshot(
+            run=lambda *_args, **_kwargs: next(responses),
+            current_pid=222,
+            mps_mode="disabled",
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw_health", "expected_health"),
+    [("0", "ok"), ("3", "degraded"), ("N/A", "unknown"), ("[Not Supported]", "unknown")],
+)
+def test_system_gpu_snapshot_derives_health_from_uncorrected_ecc_errors(
+    raw_health: str,
+    expected_health: str,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import system_gpu_snapshot
+
+    responses = iter(
+        (
+            subprocess.CompletedProcess(
+                [],
+                0,
+                f"0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, {raw_health}\n",
+                "",
+            ),
+            subprocess.CompletedProcess([], 0, "", ""),
+        )
+    )
+
+    reading = system_gpu_snapshot(
+        run=lambda *_args, **_kwargs: next(responses),
+        current_pid=222,
+        mps_mode="disabled",
+    )[0]
+
+    assert reading.health == expected_health
+
+
+@pytest.mark.parametrize("raw_health", ["-1", "1.5", "malformed"])
+def test_system_gpu_snapshot_rejects_malformed_ecc_health(raw_health: str) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import system_gpu_snapshot
+
+    responses = iter(
+        (
+            subprocess.CompletedProcess(
+                [],
+                0,
+                f"0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, {raw_health}\n",
+                "",
+            ),
+            subprocess.CompletedProcess([], 0, "", ""),
         )
     )
 
@@ -316,6 +372,42 @@ def test_shared_admission_uses_live_lease_callback_and_times_out_fail_closed() -
         )
 
 
+@pytest.mark.parametrize("minimum_candidates", [0, True, 4])
+def test_shared_admission_validates_minimum_candidates(minimum_candidates: int) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    with pytest.raises(ValueError, match="minimum_candidates"):
+        wait_for_shared_gpu_admissions(
+            snapshot=lambda: (),
+            monotonic=lambda: 0.0,
+            sleep=lambda _seconds: None,
+            total_deadline_seconds=1,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+            minimum_candidates=minimum_candidates,
+        )
+
+
+@pytest.mark.parametrize("health", ["degraded", "unknown"])
+def test_shared_admission_gate_rejects_non_ok_health(health: str) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        wait_for_shared_gpu_admissions,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    with pytest.raises(TimeoutError, match="shared GPU"):
+        wait_for_shared_gpu_admissions(
+            snapshot=lambda: (_shared_ready_reading(health=health),),
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=1,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+        )
+
+
 def test_shared_lease_rechecks_stable_cotenant_under_queue_and_gpu_locks(
     tmp_path: Path,
 ) -> None:
@@ -370,6 +462,7 @@ def test_shared_lease_rechecks_stable_cotenant_under_queue_and_gpu_locks(
         _shared_ready_reading(gpu_util=71),
         _shared_ready_reading(compute_mode="exclusive_process"),
         _shared_ready_reading(health="degraded"),
+        _shared_ready_reading(health="unknown"),
     ],
 )
 def test_shared_lease_atomic_recheck_fails_closed_and_releases_lock(
@@ -545,6 +638,70 @@ def test_stale_gpu_lock_file_is_recovered_before_shared_admission(tmp_path: Path
         policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
     )
     lease.lock.release()
+
+
+def test_requested_shared_leases_wait_for_staggered_candidates_until_t15(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import acquire_shared_gpu_leases
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshot_calls = [0]
+    gpu_zero = _shared_ready_reading(index=0)
+    gpu_one = _shared_ready_reading(index=1)
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshot_calls[0] += 1
+        if snapshot_calls[0] == 1:
+            return (gpu_zero,)
+        return (gpu_zero, gpu_one)
+
+    leases = acquire_shared_gpu_leases(
+        lock_root=tmp_path,
+        snapshot=snapshot,
+        monotonic=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        total_deadline_seconds=20,
+        policy=SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5),
+        requested=2,
+    )
+    try:
+        assert clock[0] == 15.0
+        assert snapshot_calls[0] == 5
+        assert [lease.gpu_index for lease in leases] == [0, 1]
+        assert {lease.admission.admitted_at for lease in leases} == {15.0}
+    finally:
+        for lease in leases:
+            lease.lock.release()
+
+
+def test_insufficient_shared_candidates_fail_only_at_deadline_without_locks(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        acquire_shared_gpu_leases,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    with pytest.raises(TimeoutError, match="shared GPU"):
+        acquire_shared_gpu_leases(
+            lock_root=tmp_path,
+            snapshot=lambda: (_shared_ready_reading(index=0),),
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=20,
+            policy=SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5),
+            requested=2,
+        )
+
+    assert clock[0] == 20.0
+    with ExclusiveFileLock(tmp_path / "host-queue.lock"), ExclusiveFileLock(
+        tmp_path / "gpu-0.lock"
+    ):
+        pass
 
 
 def test_process_memory_cap_sets_before_readback_and_accepts_small_numeric_noise() -> None:
