@@ -246,7 +246,18 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "qwen_thinking": "off",
         "substitution_policy": "none",
     },
-    "tasks": {"required_tasks": ("ECQA", "MATH-500")},
+    "tasks": {
+        "required_tasks": ("ECQA", "MATH-500"),
+        "strict_parser": "deterministic_marker",
+        "normalized_parser": "deterministic_marker_boxed_terminal_answer",
+        "model_judge": "disabled",
+        "math_prompt_final_instruction": "Final Answer:",
+        "separate_behavior_reports": (
+            "parseability",
+            "conditional_correctness",
+            "overall_behavior_risk",
+        ),
+    },
     "data": {
         "split_seed": 20260828,
         "optimization_items": 128,
@@ -261,7 +272,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "development_items": 100,
         "fully_heldout_items": 200,
         "tost_items": 300,
-        "tost_role": "development_plus_fully_heldout",
+        "tost_role": "calibration_plus_development",
     },
     "training": {
         "stage_one_seeds": tuple(range(2101, 2109)),
@@ -287,6 +298,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "primary_readout": "all_scored_answer_positions",
         "sensitivity_readout": "pre_answer",
         "position_pooling": "shared_hidden_observations",
+        "readout_projection": "chunked_float32",
         "moment_estimator": "uncentered_second_moment",
         "scale_grid": (0.0025, 0.005, 0.01, 0.02),
         "scale_selection": "smallest_common_pass",
@@ -296,6 +308,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "integration_orders": (8, 16, 32, 64),
         "integration_relative_tolerance": 0.01,
         "integration_near_zero_rule": "1e-6_times_max_one_abs_endpoints",
+        "single_position_disagreement_policy": "reject_single_position_claim_only",
         "full_pair_count": 3,
         "full_pair_selection": "lexicographic",
         "equivalence_margin_paired_sd": 0.10,
@@ -305,7 +318,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
             "outside_first_order",
             "state_norm_start",
             "state_norm_end",
-            "prompt_norm",
+            "prompt_difference_norm",
             "spectral_tail",
         ),
         "ridge_alpha_grid": tuple(10.0**power for power in range(-4, 5)),
@@ -313,7 +326,8 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "baseline_families": ("norm_only", "random_subspace"),
         "random_subspace_baselines": 32,
         "random_subspace_aggregation": "per_item_median",
-        "heldout_prediction_relative_error_threshold": 0.10,
+        "heldout_mae_reduction_threshold": 0.10,
+        "gate_false_accept_reduction_threshold": 0.50,
         "required_models": V3_REQUIRED_MODEL_IDS,
         "required_tasks": ("ECQA", "MATH-500"),
         "required_model_task_cells": 4,
@@ -321,12 +335,16 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
     "routing": {
         "required_models": V3_REQUIRED_MODEL_IDS,
         "required_tasks": ("ECQA", "MATH-500"),
-        "p0_items_per_task": 32,
+        "numerical_p0_items_per_required_model_task": 32,
+        "numerical_p0_required_passes_per_required_model_task": 32,
         "heldout_factorial_items": 128,
         "arms": ("baseline", "direct_only", "propagated_only", "both"),
-        "direct_definition": "target_path_effect_before_downstream_propagation",
-        "propagated_definition": "downstream_effect_induced_by_target_path",
+        "direct_definition": "final_readout_state_intervention",
+        "propagated_definition": "first_layer_full_position_tensor_intervention",
         "controls": ("identity", "no_op", "positive", "negative"),
+        "identity_noop_max_error": 0.00001,
+        "direction_absolute_tolerance_rule": "1e-6_times_max_one_abs_baseline",
+        "central_finite_difference_relative_error_limit": 0.20,
         "propagated_failure_policy": "disable_causal_routing_language_only",
     },
     "repair": {
@@ -341,7 +359,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "batch_size": 8,
         "initial_auxiliary_gradient_ratio": 0.10,
         "stage_one_streams": (3101, 3102, 3103, 3104),
-        "expansion_streams": (3105, 3106, 3107, 3108),
+        "expansion_streams": tuple(range(3101, 3109)),
         "compute_matching": "per_arm_equal_updates_batches_and_examples",
         "selection_loss_noninferiority": "required",
     },
@@ -883,8 +901,8 @@ def _validate_frozen_v3_values(payload: Mapping[str, object]) -> None:
         raise ValueError("data calibration counts must close exactly")
     if calibration_items + development_items + fully_heldout_items != analysis_items:
         raise ValueError("data analysis counts must close exactly")
-    if development_items + fully_heldout_items != tost_items:
-        raise ValueError("data TOST count must equal development plus fully held-out items")
+    if calibration_items + development_items != tost_items:
+        raise ValueError("data TOST count must equal calibration plus development items")
 
 
 def _protocol_number_tuple(value: object, location: str) -> tuple[float, ...]:

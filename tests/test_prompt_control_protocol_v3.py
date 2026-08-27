@@ -44,6 +44,11 @@ models:
 
 tasks:
   required_tasks: ECQA, MATH-500
+  strict_parser: deterministic_marker
+  normalized_parser: deterministic_marker_boxed_terminal_answer
+  model_judge: disabled
+  math_prompt_final_instruction: "Final Answer:"
+  separate_behavior_reports: parseability, conditional_correctness, overall_behavior_risk
 
 data:
   split_seed: 20260828
@@ -59,7 +64,7 @@ data:
   development_items: 100
   fully_heldout_items: 200
   tost_items: 300
-  tost_role: development_plus_fully_heldout
+  tost_role: calibration_plus_development
 
 training:
   stage_one_seeds: 2101, 2102, 2103, 2104, 2105, 2106, 2107, 2108
@@ -85,6 +90,7 @@ cf_ped:
   primary_readout: all_scored_answer_positions
   sensitivity_readout: pre_answer
   position_pooling: shared_hidden_observations
+  readout_projection: chunked_float32
   moment_estimator: uncentered_second_moment
   scale_grid: 0.0025, 0.005, 0.01, 0.02
   scale_selection: smallest_common_pass
@@ -94,6 +100,7 @@ cf_ped:
   integration_orders: 8, 16, 32, 64
   integration_relative_tolerance: 0.01
   integration_near_zero_rule: 1e-6_times_max_one_abs_endpoints
+  single_position_disagreement_policy: reject_single_position_claim_only
   full_pair_count: 3
   full_pair_selection: lexicographic
   equivalence_margin_paired_sd: 0.10
@@ -103,14 +110,15 @@ cf_ped:
     - outside_first_order
     - state_norm_start
     - state_norm_end
-    - prompt_norm
+    - prompt_difference_norm
     - spectral_tail
   ridge_alpha_grid: 0.0001, 0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000
   ridge_selection: one_standard_error
   baseline_families: norm_only, random_subspace
   random_subspace_baselines: 32
   random_subspace_aggregation: per_item_median
-  heldout_prediction_relative_error_threshold: 0.10
+  heldout_mae_reduction_threshold: 0.10
+  gate_false_accept_reduction_threshold: 0.50
   required_models: ibm-granite/granite-4.1-8b, mistralai/Ministral-3-8B-Instruct-2512-BF16
   required_tasks: ECQA, MATH-500
   required_model_task_cells: 4
@@ -118,12 +126,16 @@ cf_ped:
 routing:
   required_models: ibm-granite/granite-4.1-8b, mistralai/Ministral-3-8B-Instruct-2512-BF16
   required_tasks: ECQA, MATH-500
-  p0_items_per_task: 32
+  numerical_p0_items_per_required_model_task: 32
+  numerical_p0_required_passes_per_required_model_task: 32
   heldout_factorial_items: 128
   arms: baseline, direct_only, propagated_only, both
-  direct_definition: target_path_effect_before_downstream_propagation
-  propagated_definition: downstream_effect_induced_by_target_path
+  direct_definition: final_readout_state_intervention
+  propagated_definition: first_layer_full_position_tensor_intervention
   controls: identity, no_op, positive, negative
+  identity_noop_max_error: 0.00001
+  direction_absolute_tolerance_rule: 1e-6_times_max_one_abs_baseline
+  central_finite_difference_relative_error_limit: 0.20
   propagated_failure_policy: disable_causal_routing_language_only
 
 repair:
@@ -138,7 +150,7 @@ repair:
   batch_size: 8
   initial_auxiliary_gradient_ratio: 0.10
   stage_one_streams: 3101, 3102, 3103, 3104
-  expansion_streams: 3105, 3106, 3107, 3108
+  expansion_streams: 3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108
   compute_matching: per_arm_equal_updates_batches_and_examples
   selection_loss_noninferiority: required
 
@@ -214,6 +226,21 @@ def test_v3_example_loads_exact_panel_groups_and_boundaries() -> None:
         "repair",
         "runtime",
     )
+    assert spec.protocol_groups["tasks"]["strict_parser"] == "deterministic_marker"
+    assert spec.protocol_groups["tasks"]["normalized_parser"] == (
+        "deterministic_marker_boxed_terminal_answer"
+    )
+    assert spec.protocol_groups["tasks"]["model_judge"] == "disabled"
+    assert spec.protocol_groups["tasks"]["math_prompt_final_instruction"] == "Final Answer:"
+    assert spec.protocol_groups["data"]["tost_role"] == "calibration_plus_development"
+    assert spec.protocol_groups["cf_ped"]["heldout_mae_reduction_threshold"] == 0.10
+    assert (
+        spec.protocol_groups["routing"]["numerical_p0_required_passes_per_required_model_task"]
+        == 32
+    )
+    assert spec.protocol_groups["repair"]["expansion_streams"] == (
+        "3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108"
+    )
     assert spec.protocol_groups["models"]["required_ids"] == ", ".join(REQUIRED_MODELS)
     assert spec.protocol_groups["models"]["conditional_ids"] == CONDITIONAL_MODELS[0]
     assert normalized["model_panel"][0]["protocol_role"] == "required"
@@ -252,15 +279,50 @@ def test_v3_normalization_preserves_every_frozen_group_value(tmp_path: Path) -> 
         "development_items": 100,
         "fully_heldout_items": 200,
         "tost_items": 300,
-        "tost_role": "development_plus_fully_heldout",
+        "tost_role": "calibration_plus_development",
+    }
+    assert groups["tasks"] == {
+        "required_tasks": "ECQA, MATH-500",
+        "strict_parser": "deterministic_marker",
+        "normalized_parser": "deterministic_marker_boxed_terminal_answer",
+        "model_judge": "disabled",
+        "math_prompt_final_instruction": "Final Answer:",
+        "separate_behavior_reports": (
+            "parseability, conditional_correctness, overall_behavior_risk"
+        ),
     }
     assert groups["training"]["stage_one_seeds"] == "2101, 2102, 2103, 2104, 2105, 2106, 2107, 2108"
     assert groups["training"]["expansion_seeds"] == "2109, 2110, 2111, 2112, 2113, 2114, 2115, 2116"
     assert groups["training"]["checkpoint_steps"] == "0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100"
     assert groups["cf_ped"]["scale_grid"] == "0.0025, 0.005, 0.01, 0.02"
+    assert groups["cf_ped"]["predictor_features"] == [
+        "within_first_order",
+        "outside_first_order",
+        "state_norm_start",
+        "state_norm_end",
+        "prompt_difference_norm",
+        "spectral_tail",
+    ]
+    assert groups["cf_ped"]["readout_projection"] == "chunked_float32"
+    assert groups["cf_ped"]["single_position_disagreement_policy"] == (
+        "reject_single_position_claim_only"
+    )
+    assert groups["cf_ped"]["heldout_mae_reduction_threshold"] == 0.10
+    assert groups["cf_ped"]["gate_false_accept_reduction_threshold"] == 0.50
     assert groups["cf_ped"]["required_model_task_cells"] == 4
     assert groups["routing"]["heldout_factorial_items"] == 128
+    assert groups["routing"]["numerical_p0_items_per_required_model_task"] == 32
+    assert groups["routing"]["numerical_p0_required_passes_per_required_model_task"] == 32
+    assert groups["routing"]["direct_definition"] == "final_readout_state_intervention"
+    assert groups["routing"]["propagated_definition"] == (
+        "first_layer_full_position_tensor_intervention"
+    )
+    assert groups["routing"]["identity_noop_max_error"] == 0.00001
+    assert groups["routing"]["central_finite_difference_relative_error_limit"] == 0.20
     assert groups["repair"]["stage_one_streams"] == "3101, 3102, 3103, 3104"
+    assert groups["repair"]["expansion_streams"] == (
+        "3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108"
+    )
     assert groups["runtime"]["stage_one_gpu_hours"] == 320
     assert groups["runtime"]["gpu_sharing"] == SHARED_CAPACITY_POLICY
 
@@ -325,14 +387,59 @@ def test_v3_rejects_unknown_or_missing_fields_at_each_supported_level(
             "cf_ped.scale_selection",
         ),
         (
+            "model_judge: disabled",
+            "model_judge: enabled",
+            "tasks.model_judge",
+        ),
+        (
+            "normalized_parser: deterministic_marker_boxed_terminal_answer",
+            "normalized_parser: model_judge",
+            "tasks.normalized_parser",
+        ),
+        (
+            "tost_role: calibration_plus_development",
+            "tost_role: development_plus_fully_heldout",
+            "data.tost_role",
+        ),
+        (
+            "readout_projection: chunked_float32",
+            "readout_projection: full_bfloat16",
+            "cf_ped.readout_projection",
+        ),
+        (
+            "gate_false_accept_reduction_threshold: 0.50",
+            "gate_false_accept_reduction_threshold: 0.49",
+            "cf_ped.gate_false_accept_reduction_threshold",
+        ),
+        (
             "heldout_factorial_items: 128",
             "heldout_factorial_items: 127",
             "routing.heldout_factorial_items",
         ),
         (
+            "identity_noop_max_error: 0.00001",
+            "identity_noop_max_error: 0.00002",
+            "routing.identity_noop_max_error",
+        ),
+        (
+            "direct_definition: final_readout_state_intervention",
+            "direct_definition: target_path_effect",
+            "routing.direct_definition",
+        ),
+        (
+            "numerical_p0_required_passes_per_required_model_task: 32",
+            "numerical_p0_required_passes_per_required_model_task: 31",
+            "routing.numerical_p0_required_passes_per_required_model_task",
+        ),
+        (
             "eligible_pair_selection: first_eligible_lexicographic",
             "eligible_pair_selection: random",
             "repair.eligible_pair_selection",
+        ),
+        (
+            "expansion_streams: 3101, 3102, 3103, 3104, 3105, 3106, 3107, 3108",
+            "expansion_streams: 3105, 3106, 3107, 3108",
+            "repair.expansion_streams",
         ),
         ("stage_one_gpu_hours: 320", "stage_one_gpu_hours: 319", "runtime.stage_one_gpu_hours"),
     ],
