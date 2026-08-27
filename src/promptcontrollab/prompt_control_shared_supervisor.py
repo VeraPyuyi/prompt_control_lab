@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Protocol, cast
 
 from promptcontrollab.files import JsonDict
@@ -39,10 +40,15 @@ class SharedSupervisorSpec(Protocol):
     def execution_mode(self) -> str: ...
 
     @property
+    def experiment_id(self) -> str: ...
+
+    @property
     def evidence_dir(self) -> Path | None: ...
 
     @property
     def protocol_groups(self) -> Mapping[str, JsonDict]: ...
+
+    def protocol_dict(self) -> JsonDict: ...
 
 
 class SupervisorLease(Protocol):
@@ -50,13 +56,13 @@ class SupervisorLease(Protocol):
     admission: Any
     memory_cap_mib: int
 
-    def __enter__(self) -> SupervisorLease: ...
+    def __enter__(self) -> object: ...
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_value: BaseException | None,
-        traceback: object | None,
+        traceback: TracebackType | None,
     ) -> None: ...
 
 
@@ -950,12 +956,12 @@ class _DefaultSharedSupervisorRuntime:
             selected = tuple(
                 lease for lease in leases if lease.gpu_index in preferred_set
             )
-            for lease in leases:
-                if lease.gpu_index not in preferred_set:
-                    lease.__exit__(None, None, None)
+            for acquired_lease in leases:
+                if acquired_lease.gpu_index not in preferred_set:
+                    acquired_lease.__exit__(None, None, None)
             if len(selected) != len(preferred_set):
-                for lease in selected:
-                    lease.__exit__(None, None, None)
+                for selected_lease in selected:
+                    selected_lease.__exit__(None, None, None)
                 raise TimeoutError("the bound GPU did not complete shared admission")
         else:
             selected = cast(tuple[SupervisorLease, ...], leases)
