@@ -160,6 +160,21 @@ def test_v2_rejects_drift_from_frozen_shared_capacity_numbers(
         load_prompt_control_spec(path)
 
 
+def test_v2_rejects_near_but_distinct_shared_capacity_number(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_runner import load_prompt_control_spec
+
+    policy = dict(APPROVED_SHARED_CAPACITY_POLICY)
+    policy["admission_window_seconds"] = 600.0000000000001
+    path = tmp_path / "near-shared-threshold.yaml"
+    _write_v2_with_gpu_sharing(path, policy)
+
+    with pytest.raises(
+        ValueError,
+        match=r"runtime\.gpu_sharing\.admission_window_seconds",
+    ):
+        load_prompt_control_spec(path)
+
+
 @pytest.mark.parametrize(
     "field_name",
     [

@@ -405,12 +405,7 @@ def _validate_shared_capacity_policy(value: Mapping[str, object]) -> None:
         location = f"runtime.gpu_sharing.{field_name}"
         if isinstance(raw_value, bool) or not isinstance(raw_value, int | float):
             raise ValueError(f"{location} must be numeric")
-        if not math.isclose(
-            float(raw_value),
-            float(cast(int, expected_value)),
-            rel_tol=0.0,
-            abs_tol=1e-12,
-        ):
+        if raw_value != expected_value:
             raise ValueError(f"{location} must be frozen at {expected_value}")
 
 
