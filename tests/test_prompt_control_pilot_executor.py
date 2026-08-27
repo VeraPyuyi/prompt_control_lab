@@ -134,6 +134,31 @@ def _manifest() -> object:
     )()
 
 
+def _set_worker_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    canonical_evidence_dir: Path,
+    model_id: str,
+    attempt: int = 1,
+    gpu_index: int = 2,
+) -> tuple[Path, Path]:
+    from promptcontrollab.prompt_control_hf import model_slug
+
+    shard = Path(f"{canonical_evidence_dir}.workers") / model_slug(model_id)
+    budget = canonical_evidence_dir / "runtime_budget.json"
+    values = {
+        "PCL_PILOT_MODEL_ID": model_id,
+        "PCL_PILOT_EVIDENCE_DIR": str(shard),
+        "PCL_PILOT_BUDGET_PATH": str(budget),
+        "PCL_PILOT_EXECUTION_ATTEMPT": str(attempt),
+        "PCL_PILOT_DEFER_OUTPUTS": "1",
+        "PCL_PILOT_GPU_INDEX": str(gpu_index),
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return shard, budget
+
+
 def test_checkpoint_selection_uses_earliest_exact_tie() -> None:
     from promptcontrollab.prompt_control_pilot_executor import select_best_checkpoint
 
@@ -1028,7 +1053,7 @@ def test_executor_writes_internal_store_and_keeps_pilot_inconclusive(tmp_path: P
     assert str(tmp_path) not in json.dumps(aggregate)
 
 
-def test_single_model_workers_share_store_without_premature_global_completion(
+def test_single_model_worker_writes_only_its_private_shard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from promptcontrollab.prompt_control_pilot_executor import (
@@ -1038,7 +1063,7 @@ def test_single_model_workers_share_store_without_premature_global_completion(
 
     granite = "ibm-granite/granite-4.1-8b"
     qwen = "Qwen/Qwen3.5-9B"
-    evidence_dir = tmp_path / "evidence"
+    evidence_dir = tmp_path / "canonical-evidence"
     spec = type(
         "Spec",
         (),
@@ -1061,25 +1086,38 @@ def test_single_model_workers_share_store_without_premature_global_completion(
         load_manifest=lambda task: _manifest(),
     )
 
-    monkeypatch.setenv("PCL_PILOT_MODEL_ID", granite)
-    first = execute_pilot(spec, dependencies=dependencies)
+    shard, budget = _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=evidence_dir,
+        model_id=granite,
+        attempt=1,
+    )
+    result = execute_pilot(spec, dependencies=dependencies)
 
-    first_status = json.loads((evidence_dir / "pilot_status.json").read_text(encoding="utf-8"))
+    shard_status = json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))
     assert prepared == [granite]
-    assert first.lifecycle_status == "QUEUED"
-    assert first_status["lifecycle_status"] == "QUEUED"
+    assert result.lifecycle_status == "COMPLETE"
+    assert result.evidence_dir == shard
+    assert shard_status["lifecycle_status"] == "COMPLETE"
     assert {
-        (run["model_id"], run["lifecycle_status"]) for run in first_status["runs"]
-    } == {(granite, "COMPLETE"), (qwen, "QUEUED")}
+        (run["model_id"], run["lifecycle_status"]) for run in shard_status["runs"]
+    } == {(granite, "COMPLETE")}
+    assert not evidence_dir.joinpath("protocol.json").exists()
+    assert not budget.exists()
 
-    monkeypatch.setenv("PCL_PILOT_MODEL_ID", qwen)
-    second = execute_pilot(spec, dependencies=dependencies)
-
-    second_status = json.loads((evidence_dir / "pilot_status.json").read_text(encoding="utf-8"))
-    assert prepared == [granite, qwen]
-    assert second.lifecycle_status == "COMPLETE"
-    assert second_status["lifecycle_status"] == "COMPLETE"
-    assert {run["lifecycle_status"] for run in second_status["runs"]} == {"COMPLETE"}
+    records = [
+        json.loads(line)
+        for line in (shard / "records.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert {record["model_id"] for record in records} == {granite}
+    runtime = [record for record in records if record["event"] == "RUNTIME_METADATA"]
+    p0 = [record for record in records if record["event"] == "P0"]
+    assert {record["execution_attempt"] for record in runtime} == {1}
+    assert all("execution_attempt" not in record for record in p0)
+    protocol = json.loads((shard / "protocol.json").read_text(encoding="utf-8"))
+    assert protocol["worker_scope"]["model_id"] == granite
+    assert "execution_attempt" not in protocol["worker_scope"]
 
 
 def test_single_model_worker_rejects_model_outside_frozen_spec(
@@ -1106,6 +1144,11 @@ def test_single_model_worker_rejects_model_outside_frozen_spec(
             "protocol_dict": lambda self: {"experiment_id": "invalid-worker-pilot"},
         },
     )()
+    _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=evidence_dir,
+        model_id="ibm-granite/granite-4.1-8b",
+    )
     monkeypatch.setenv("PCL_PILOT_MODEL_ID", "unknown/model")
 
     with pytest.raises(ValueError, match="PCL_PILOT_MODEL_ID"):
@@ -1121,7 +1164,164 @@ def test_single_model_worker_rejects_model_outside_frozen_spec(
     assert not evidence_dir.exists()
 
 
-def test_later_single_model_worker_cannot_erase_prior_invalid_science(
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("PCL_PILOT_EXECUTION_ATTEMPT", "2", "EXECUTION_ATTEMPT"),
+        ("PCL_PILOT_EXECUTION_ATTEMPT", "-1", "EXECUTION_ATTEMPT"),
+        ("PCL_PILOT_DEFER_OUTPUTS", "0", "DEFER_OUTPUTS"),
+        ("PCL_PILOT_GPU_INDEX", "gpu-2", "GPU_INDEX"),
+        ("PCL_PILOT_GPU_INDEX", "-1", "GPU_INDEX"),
+    ],
+)
+def test_worker_rejects_invalid_internal_scalar_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+    message: str,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_executor import (
+        PilotExecutionDependencies,
+        execute_pilot,
+    )
+
+    model_id = "ibm-granite/granite-4.1-8b"
+    canonical = tmp_path / "canonical"
+    spec = type(
+        "Spec",
+        (),
+        {
+            "execution_mode": "pilot_smoke",
+            "experiment_id": "invalid-worker-overrides",
+            "evidence_dir": canonical,
+            "protocol_groups": {
+                "models": {"ids": model_id},
+                "tasks": {"pilot": "ECQA, MATH-500"},
+                "training": {"seeds": "1101"},
+            },
+            "protocol_dict": lambda self: {"experiment_id": "invalid-worker-overrides"},
+        },
+    )()
+    _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=canonical,
+        model_id=model_id,
+    )
+    monkeypatch.setenv(field, value)
+
+    with pytest.raises(ValueError, match=message):
+        execute_pilot(
+            spec,
+            dependencies=PilotExecutionDependencies(
+                prepare_model=lambda selected: None,
+                acquire_adapter=lambda selected: _FakeAdapter(selected),
+                load_manifest=lambda task: _manifest(),
+            ),
+        )
+
+    assert not canonical.exists()
+    assert not Path(f"{canonical}.workers").exists()
+
+
+@pytest.mark.parametrize("override", ["evidence", "budget"])
+def test_worker_rejects_paths_outside_supervisor_owned_roots(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    override: str,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_executor import (
+        PilotExecutionDependencies,
+        execute_pilot,
+    )
+
+    model_id = "ibm-granite/granite-4.1-8b"
+    canonical = tmp_path / "canonical"
+    spec = type(
+        "Spec",
+        (),
+        {
+            "execution_mode": "pilot_smoke",
+            "experiment_id": "invalid-worker-paths",
+            "evidence_dir": canonical,
+            "protocol_groups": {
+                "models": {"ids": model_id},
+                "tasks": {"pilot": "ECQA, MATH-500"},
+                "training": {"seeds": "1101"},
+            },
+            "protocol_dict": lambda self: {"experiment_id": "invalid-worker-paths"},
+        },
+    )()
+    _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=canonical,
+        model_id=model_id,
+    )
+    if override == "evidence":
+        monkeypatch.setenv("PCL_PILOT_EVIDENCE_DIR", str(tmp_path / "foreign" / "granite"))
+    else:
+        monkeypatch.setenv("PCL_PILOT_BUDGET_PATH", str(tmp_path / "foreign-budget.json"))
+
+    with pytest.raises(ValueError, match=r"EVIDENCE_DIR|BUDGET_PATH"):
+        execute_pilot(
+            spec,
+            dependencies=PilotExecutionDependencies(
+                prepare_model=lambda selected: None,
+                acquire_adapter=lambda selected: _FakeAdapter(selected),
+                load_manifest=lambda task: _manifest(),
+            ),
+        )
+
+
+def test_worker_lock_is_model_scoped_and_never_canonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_pilot_executor as executor
+
+    model_id = "ibm-granite/granite-4.1-8b"
+    canonical = tmp_path / "canonical"
+    shard, _ = _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=canonical,
+        model_id=model_id,
+    )
+    spec = type(
+        "Spec",
+        (),
+        {
+            "execution_mode": "pilot_smoke",
+            "experiment_id": "worker-lock",
+            "evidence_dir": canonical,
+            "protocol_groups": {
+                "models": {"ids": model_id},
+                "tasks": {"pilot": "ECQA, MATH-500"},
+                "training": {"seeds": "1101"},
+            },
+            "protocol_dict": lambda self: {"experiment_id": "worker-lock"},
+        },
+    )()
+    observed: list[Path] = []
+    real_lock = executor.ExclusiveFileLock
+
+    def recording_lock(path: Path) -> object:
+        observed.append(path)
+        return real_lock(path)
+
+    monkeypatch.setattr(executor, "ExclusiveFileLock", recording_lock)
+    executor.execute_pilot(
+        spec,
+        dependencies=executor.PilotExecutionDependencies(
+            prepare_model=lambda selected: None,
+            acquire_adapter=lambda selected: _FakeAdapter(selected),
+            load_manifest=lambda task: _manifest(),
+        ),
+    )
+
+    assert observed == [shard.parent / f".{shard.name}.writer.lock"]
+    assert canonical.parent / f".{canonical.name}.writer.lock" not in observed
+
+
+def test_worker_attempt_one_cannot_erase_attempt_zero_invalid_science(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from promptcontrollab.prompt_control_pilot_executor import (
@@ -1130,8 +1330,7 @@ def test_later_single_model_worker_cannot_erase_prior_invalid_science(
     )
 
     granite = "ibm-granite/granite-4.1-8b"
-    qwen = "Qwen/Qwen3.5-9B"
-    evidence_dir = tmp_path / "evidence"
+    evidence_dir = tmp_path / "canonical-evidence"
     spec = type(
         "Spec",
         (),
@@ -1140,7 +1339,7 @@ def test_later_single_model_worker_cannot_erase_prior_invalid_science(
             "experiment_id": "worker-invalid-aggregation",
             "evidence_dir": evidence_dir,
             "protocol_groups": {
-                "models": {"ids": f"{granite}, {qwen}"},
+                "models": {"ids": granite},
                 "tasks": {"pilot": "ECQA, MATH-500"},
                 "training": {"seeds": "1101"},
             },
@@ -1154,23 +1353,38 @@ def test_later_single_model_worker_cannot_erase_prior_invalid_science(
             result.logits[:] = np.nan
             return result
 
-    dependencies = PilotExecutionDependencies(
+    invalid_dependencies = PilotExecutionDependencies(
         prepare_model=lambda model_id: None,
-        acquire_adapter=lambda model_id: (
-            InvalidAdapter(model_id) if model_id == granite else _FakeAdapter(model_id)
-        ),
+        acquire_adapter=lambda model_id: InvalidAdapter(model_id),
         load_manifest=lambda task: _manifest(),
     )
-    monkeypatch.setenv("PCL_PILOT_MODEL_ID", granite)
-    execute_pilot(spec, dependencies=dependencies)
-    assert json.loads((evidence_dir / "pilot_status.json").read_text(encoding="utf-8"))[
+    shard, _ = _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=evidence_dir,
+        model_id=granite,
+        attempt=0,
+    )
+    execute_pilot(spec, dependencies=invalid_dependencies)
+    assert json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))[
         "scientific_status"
     ] == "INVALID"
 
-    monkeypatch.setenv("PCL_PILOT_MODEL_ID", qwen)
-    execute_pilot(spec, dependencies=dependencies)
+    _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=evidence_dir,
+        model_id=granite,
+        attempt=1,
+    )
+    execute_pilot(
+        spec,
+        dependencies=PilotExecutionDependencies(
+            prepare_model=lambda model_id: None,
+            acquire_adapter=lambda model_id: _FakeAdapter(model_id),
+            load_manifest=lambda task: _manifest(),
+        ),
+    )
 
-    assert json.loads((evidence_dir / "pilot_status.json").read_text(encoding="utf-8"))[
+    assert json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))[
         "scientific_status"
     ] == "INVALID"
 
@@ -1201,6 +1415,33 @@ def test_default_runtime_persists_total_gpu_budget_across_worker_instances(
     recovered = executor._DefaultPilotRuntime(spec)
     with pytest.raises(RuntimeError, match="72 GPU-hour"), recovered.adapter_session(model_id):
         pass
+
+
+def test_worker_default_runtime_uses_shared_canonical_budget_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from promptcontrollab import prompt_control_pilot_executor as executor
+
+    model_id = "ibm-granite/granite-4.1-8b"
+    canonical = tmp_path / "canonical"
+    _, budget = _set_worker_environment(
+        monkeypatch,
+        canonical_evidence_dir=canonical,
+        model_id=model_id,
+    )
+    spec = type(
+        "Spec",
+        (),
+        {
+            "execution_mode": "pilot_training",
+            "evidence_dir": canonical,
+            "protocol_groups": {"models": {"ids": model_id}},
+        },
+    )()
+
+    runtime = executor._DefaultPilotRuntime(spec)
+
+    assert runtime._budget_ledger.path == budget
 
 def test_training_status_exposes_structurally_underpowered_pair_gate(tmp_path: Path) -> None:
     from promptcontrollab.prompt_control_pilot_executor import (

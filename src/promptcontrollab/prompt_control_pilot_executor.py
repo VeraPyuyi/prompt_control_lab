@@ -204,6 +204,99 @@ class PilotExecutionResult:
     preempted_runs: int
 
 
+_WORKER_ENVIRONMENT_NAMES = (
+    "PCL_PILOT_MODEL_ID",
+    "PCL_PILOT_EVIDENCE_DIR",
+    "PCL_PILOT_BUDGET_PATH",
+    "PCL_PILOT_EXECUTION_ATTEMPT",
+    "PCL_PILOT_DEFER_OUTPUTS",
+    "PCL_PILOT_GPU_INDEX",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PilotWorkerContext:
+    """Validated supervisor-owned boundaries for one internal model worker."""
+
+    model_id: str
+    evidence_dir: Path
+    budget_path: Path
+    execution_attempt: int
+    gpu_index: int
+    defer_outputs: bool = True
+
+
+def resolve_pilot_worker_context(spec: PilotSpec) -> PilotWorkerContext | None:
+    """Read the closed internal worker environment without creating paths."""
+
+    present = {
+        name: os.environ[name]
+        for name in _WORKER_ENVIRONMENT_NAMES
+        if name in os.environ
+    }
+    if not present:
+        return None
+    if set(present) != set(_WORKER_ENVIRONMENT_NAMES):
+        missing = sorted(set(_WORKER_ENVIRONMENT_NAMES) - set(present))
+        raise ValueError(f"internal worker environment is incomplete; missing={missing}")
+    if spec.evidence_dir is None:
+        raise ValueError("internal worker environment requires the configured evidence_dir")
+
+    declared_model_ids = _csv(spec.protocol_groups["models"].get("ids"))
+    model_id = present["PCL_PILOT_MODEL_ID"].strip()
+    if not model_id or model_id not in declared_model_ids:
+        raise ValueError(
+            "PCL_PILOT_MODEL_ID must name exactly one model declared by the v2 spec"
+        )
+
+    canonical_root = spec.evidence_dir.resolve(strict=False)
+    worker_root = Path(f"{canonical_root}.workers")
+    expected_shard = worker_root / model_slug(model_id)
+    evidence_dir = _absolute_worker_path(
+        present["PCL_PILOT_EVIDENCE_DIR"],
+        name="PCL_PILOT_EVIDENCE_DIR",
+    )
+    if evidence_dir.resolve(strict=False) != expected_shard.resolve(strict=False):
+        raise ValueError(
+            "PCL_PILOT_EVIDENCE_DIR must be the assigned model shard under the worker root"
+        )
+
+    budget_path = _absolute_worker_path(
+        present["PCL_PILOT_BUDGET_PATH"],
+        name="PCL_PILOT_BUDGET_PATH",
+    )
+    expected_budget = canonical_root / "runtime_budget.json"
+    if budget_path.resolve(strict=False) != expected_budget.resolve(strict=False):
+        raise ValueError("PCL_PILOT_BUDGET_PATH must be the canonical Pilot budget path")
+
+    raw_attempt = present["PCL_PILOT_EXECUTION_ATTEMPT"]
+    if raw_attempt not in {"0", "1"}:
+        raise ValueError("PCL_PILOT_EXECUTION_ATTEMPT must be 0 or 1")
+    if present["PCL_PILOT_DEFER_OUTPUTS"] != "1":
+        raise ValueError("PCL_PILOT_DEFER_OUTPUTS must be 1 for an internal worker")
+    raw_gpu_index = present["PCL_PILOT_GPU_INDEX"]
+    if not raw_gpu_index.isascii() or not raw_gpu_index.isdigit():
+        raise ValueError("PCL_PILOT_GPU_INDEX must be a non-negative integer")
+
+    return PilotWorkerContext(
+        model_id=model_id,
+        evidence_dir=evidence_dir,
+        budget_path=budget_path,
+        execution_attempt=int(raw_attempt),
+        gpu_index=int(raw_gpu_index),
+    )
+
+
+def _absolute_worker_path(raw_value: str, *, name: str) -> Path:
+    value = raw_value.strip()
+    if not value:
+        raise ValueError(f"{name} must be a non-empty absolute path")
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError(f"{name} must be an absolute supervisor-owned path")
+    return path
+
+
 @dataclass(frozen=True)
 class PilotExecutionDependencies:
     """All stateful boundaries; callbacks are invoked serially by the executor."""
@@ -219,6 +312,7 @@ class PilotExecutionDependencies:
 class _DefaultPilotRuntime:
     def __init__(self, spec: PilotSpec) -> None:
         self.spec = spec
+        self._worker_context = resolve_pilot_worker_context(spec)
         self._manifests: dict[str, Any] = {}
         self._tokenizers: dict[str, Any] | None = None
         self._active_gpu: int | None = None
@@ -228,8 +322,13 @@ class _DefaultPilotRuntime:
         self._lock_root = Path(os.environ.get("PCL_PILOT_LOCK_DIR", "/tmp/pcl-pilot-locks"))
         if spec.evidence_dir is None:
             raise ValueError("Pilot runtime requires evidence_dir for the persistent GPU budget")
+        budget_path = (
+            self._worker_context.budget_path
+            if self._worker_context is not None
+            else spec.evidence_dir / "runtime_budget.json"
+        )
         self._budget_ledger = PersistentGpuBudgetLedger(
-            spec.evidence_dir / "runtime_budget.json"
+            budget_path
         )
 
     def prepare_model(self, model_id: str) -> None:
@@ -1700,15 +1799,24 @@ def execute_pilot(
 
     if spec.evidence_dir is None:
         raise ValueError("Pilot execution requires evidence_dir")
-    lock_path = spec.evidence_dir.parent / f".{spec.evidence_dir.name}.writer.lock"
+    worker_context = resolve_pilot_worker_context(spec)
+    evidence_dir = (
+        worker_context.evidence_dir if worker_context is not None else spec.evidence_dir
+    )
+    lock_path = evidence_dir.parent / f".{evidence_dir.name}.writer.lock"
     with ExclusiveFileLock(lock_path):
-        return _execute_pilot_unlocked(spec, dependencies=dependencies)
+        return _execute_pilot_unlocked(
+            spec,
+            dependencies=dependencies,
+            worker_context=worker_context,
+        )
 
 
 def _execute_pilot_unlocked(
     spec: PilotSpec,
     *,
     dependencies: PilotExecutionDependencies,
+    worker_context: PilotWorkerContext | None = None,
 ) -> PilotExecutionResult:
     """Execute a smoke/training Pilot while keeping science and lifecycle separate."""
 
@@ -1717,7 +1825,12 @@ def _execute_pilot_unlocked(
     if spec.evidence_dir is None:
         raise ValueError("Pilot execution requires evidence_dir")
     declared_model_ids = _csv(spec.protocol_groups["models"].get("ids"))
-    model_ids, isolated_worker = _select_worker_models(declared_model_ids)
+    if worker_context is None:
+        model_ids = declared_model_ids
+        evidence_dir = spec.evidence_dir
+    else:
+        model_ids = (worker_context.model_id,)
+        evidence_dir = worker_context.evidence_dir
     tasks = _pilot_tasks(spec.protocol_groups["tasks"])
     seeds = _integer_csv(spec.protocol_groups["training"].get("seeds"))
     if spec.execution_mode == "pilot_smoke":
@@ -1727,15 +1840,20 @@ def _execute_pilot_unlocked(
     for model_id in model_ids:
         dependencies.prepare_model(model_id)
     manifests = {task: dependencies.load_manifest(task) for task in tasks}
-    protocol = _enriched_pilot_protocol(spec, manifests=manifests, seeds=seeds)
-    store = PromptControlEvidenceStore(spec.evidence_dir)
+    protocol = _enriched_pilot_protocol(
+        spec,
+        manifests=manifests,
+        seeds=seeds,
+        worker_context=worker_context,
+    )
+    store = PromptControlEvidenceStore(
+        evidence_dir,
+        assigned_model_id=(
+            worker_context.model_id if worker_context is not None else None
+        ),
+    )
     store.initialize(protocol)
     store.recover()
-    if isolated_worker:
-        for declared_model_id in declared_model_ids:
-            for task in tasks:
-                for seed in seeds:
-                    store.queue_run(declared_model_id, task, seed)
 
     existing_status = store.read_pilot_status()
     invalid = existing_status.get("scientific_status") == "INVALID"
@@ -1758,9 +1876,24 @@ def _execute_pilot_unlocked(
                     "runtime",
                     "RUNTIME_METADATA",
                     payload=build_runtime_metadata(spec, adapter, model_id),
+                    execution_attempt=(
+                        worker_context.execution_attempt
+                        if worker_context is not None
+                        else None
+                    ),
                 )
                 if not _capabilities_complete(adapter):
-                    _append_event(store, model_id, "capability", "CAPABILITY_MISSING")
+                    _append_event(
+                        store,
+                        model_id,
+                        "capability",
+                        "CAPABILITY_MISSING",
+                        execution_attempt=(
+                            worker_context.execution_attempt
+                            if worker_context is not None
+                            else None
+                        ),
+                    )
                     continue
                 p0_by_task: dict[str, P0Result] = {}
                 for task in tasks:
@@ -1939,6 +2072,11 @@ def _execute_pilot_unlocked(
                 "model",
                 "MODEL_UNAVAILABLE",
                 payload={"reason": str(exc)},
+                execution_attempt=(
+                    worker_context.execution_attempt
+                    if worker_context is not None
+                    else None
+                ),
             )
             continue
 
@@ -1961,7 +2099,7 @@ def _execute_pilot_unlocked(
     return PilotExecutionResult(
         lifecycle_status=str(store.read_pilot_status()["lifecycle_status"]),
         scientific_status=status,
-        evidence_dir=spec.evidence_dir,
+        evidence_dir=evidence_dir,
         complete_runs=sum(
             state.lifecycle_status is RunLifecycleStatus.COMPLETE for state in states
         ),
@@ -2603,21 +2741,12 @@ def _csv(value: object) -> tuple[str, ...]:
     return result
 
 
-def _select_worker_models(model_ids: tuple[str, ...]) -> tuple[tuple[str, ...], bool]:
-    raw_model_id = os.environ.get("PCL_PILOT_MODEL_ID")
-    if raw_model_id is None:
-        return model_ids, False
-    selected_model_id = raw_model_id.strip()
-    if not selected_model_id or selected_model_id not in model_ids:
-        raise ValueError("PCL_PILOT_MODEL_ID must name exactly one model declared by the v2 spec")
-    return (selected_model_id,), True
-
-
 def _enriched_pilot_protocol(
     spec: PilotSpec,
     *,
     manifests: Mapping[str, Any],
     seeds: Sequence[int],
+    worker_context: PilotWorkerContext | None = None,
 ) -> JsonDict:
     """Attach deterministic item manifests and named random streams to protocol.json."""
 
@@ -2643,6 +2772,12 @@ def _enriched_pilot_protocol(
         "operating_point_seed_offsets": [10000, 20000],
         "repair_draw_rule": "deterministic_model_task_arithmetic",
     }
+    if worker_context is not None:
+        protocol["worker_scope"] = {
+            "model_id": worker_context.model_id,
+            "evidence_scope": "model_only",
+            "deferred_outputs": True,
+        }
     return cast(JsonDict, protocol)
 
 
@@ -2738,16 +2873,28 @@ def _append_event(
     *,
     seed: int = 0,
     payload: Mapping[str, object] | None = None,
+    execution_attempt: int | None = None,
 ) -> None:
-    store.append_record(
-        {
-            "model_id": model_id,
-            "task_id": task,
-            "seed": seed,
-            "event": event,
-            "payload": dict(payload or {}),
-        }
-    )
+    record: dict[str, object] = {
+        "model_id": model_id,
+        "task_id": task,
+        "seed": seed,
+        "event": event,
+        "payload": dict(payload or {}),
+    }
+    if execution_attempt is not None:
+        if event not in {
+            "RUNTIME_METADATA",
+            "CAPABILITY_MISSING",
+            "MODEL_UNAVAILABLE",
+        }:
+            raise ValueError(
+                "execution_attempt is limited to runtime and model-availability records"
+            )
+        if execution_attempt not in {0, 1}:
+            raise ValueError("execution_attempt must be 0 or 1")
+        record["execution_attempt"] = execution_attempt
+    store.append_record(record)
 
 
 def _publish_smoke_run(
