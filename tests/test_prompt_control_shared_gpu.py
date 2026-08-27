@@ -429,6 +429,34 @@ def test_unknown_or_unhealthy_device_fields_are_ineligible(
     assert tracker.observe([_reading(**{field_name: value})], now=10.0) == ()
 
 
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("mps_mode", "unknown"),
+        ("mig_mode", "unknown"),
+        ("compute_mode", "unknown"),
+        ("health", "degraded"),
+    ],
+)
+def test_unknown_or_unhealthy_mid_window_reading_forces_a_fresh_window(
+    field_name: str, value: str
+) -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    tracker = SharedAdmissionTracker(
+        SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    )
+
+    assert tracker.observe([_reading()], now=0.0) == ()
+    assert tracker.observe([_reading(**{field_name: value})], now=5.0) == ()
+    assert tracker.observe([_reading()], now=10.0) == ()
+    assert tracker.observe([_reading()], now=15.0) == ()
+    assert [item.gpu_index for item in tracker.observe([_reading()], now=20.0)] == [0]
+
+
 def test_competing_pcl_lease_resets_the_window() -> None:
     from promptcontrollab.prompt_control_shared_gpu import (
         SharedAdmissionTracker,
@@ -508,6 +536,26 @@ def test_admissions_are_sorted_by_capacity_utilization_and_index_then_limited() 
 
     assert [item.gpu_index for item in admissions] == [2, 1, 0]
     assert len({item.gpu_index for item in admissions}) == 3
+
+
+def test_equal_capacity_and_utilization_candidates_are_sorted_by_gpu_index() -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    tracker = SharedAdmissionTracker(
+        SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1)
+    )
+    tied_readings = [
+        _reading(index=7, free_memory_mib=66000, gpu_util_percent=20),
+        _reading(index=2, free_memory_mib=66000, gpu_util_percent=20),
+    ]
+
+    assert tracker.observe(tied_readings, now=0.0) == ()
+    assert [
+        item.gpu_index for item in tracker.observe(tied_readings, now=1.0)
+    ] == [2, 7]
 
 
 def test_observe_rejects_duplicate_gpu_indices_and_invalid_time() -> None:
