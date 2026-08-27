@@ -1373,6 +1373,8 @@ def _private_module_main(argv: Sequence[str] | None = None) -> int:
             runtime_profile_root=Path(parsed.runtime_profile_root).resolve(strict=False),
         )
     except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        if os.environ.get("PCL_PILOT_RAISE_PROFILE_ERRORS") == "1":
+            raise
         return 2
     return 0
 

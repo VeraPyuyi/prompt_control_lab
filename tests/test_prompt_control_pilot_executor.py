@@ -11,6 +11,16 @@ import numpy as np
 import pytest
 
 
+def test_to_numpy_converts_bfloat16_tensors_before_numpy() -> None:
+    torch = pytest.importorskip("torch")
+    from promptcontrollab.prompt_control_pilot_executor import _to_numpy
+
+    converted = _to_numpy(torch.tensor([1.5, -2.0], dtype=torch.bfloat16))
+
+    assert converted.dtype == np.float32
+    np.testing.assert_allclose(converted, np.asarray([1.5, -2.0], dtype=np.float32))
+
+
 @dataclass
 class _Result:
     readout_value: float

@@ -519,6 +519,8 @@ def profile_model_runtime(
                     )
                 )
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        if os.environ.get("PCL_PILOT_RAISE_PROFILE_ERRORS") == "1":
+            raise
         lowered = str(exc).casefold()
         reason = (
             "memory_cap_unavailable"
@@ -673,6 +675,8 @@ def _profile_runtime_task(
         finite = finite and controls_finite
         controls_passed = controls_finite and identity_max_error <= 1e-5
     except (ArithmeticError, RuntimeError, TypeError, ValueError) as exc:
+        if os.environ.get("PCL_PILOT_RAISE_PROFILE_ERRORS") == "1":
+            raise
         lowered = str(exc).casefold()
         if "non-finite" in lowered or "nonfinite" in lowered:
             execution_reason = "non_finite_values"
@@ -2628,7 +2632,16 @@ def _from_numpy_like(prompt: Any, adapter: PilotAdapter) -> Any:
 
 def _to_numpy(value: Any, *, dtype: str | None = None) -> Any:
     np = _numpy()
-    detached = value.detach().cpu().numpy() if hasattr(value, "detach") else value
+    if hasattr(value, "detach"):
+        detached = value.detach()
+        if str(getattr(detached, "dtype", "")).casefold() in {
+            "torch.bfloat16",
+            "bfloat16",
+        }:
+            detached = detached.float()
+        detached = detached.cpu().numpy()
+    else:
+        detached = value
     return np.asarray(detached, dtype=dtype)
 
 
