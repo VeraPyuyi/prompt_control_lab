@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import median
 
 _KNOWN_MODES = frozenset({"enabled", "disabled", "not_supported", "n/a"})
@@ -87,7 +87,7 @@ class SharedGpuReading:
     gpu_util_percent: int
     memory_util_percent: int
     external_memory_mib: int
-    external_process_handles: frozenset[str]
+    external_process_handles: frozenset[str] = field(repr=False)
     mps_mode: str
     mig_mode: str
     compute_mode: str
@@ -129,7 +129,7 @@ class SharedAdmission:
     admitted_at: float
     launch_free_memory_mib: int
     baseline_external_memory_mib: int
-    baseline_external_process_handles: frozenset[str]
+    baseline_external_process_handles: frozenset[str] = field(repr=False)
     process_cap_mib: int
     utilization_median_percent: float
     utilization_peak_percent: int
@@ -163,6 +163,7 @@ class SharedAdmission:
 class _AdmissionWindow:
     started_at: float
     last_seen_at: float
+    last_bucket_index: int
     baseline_external_memory_mib: int
     baseline_external_process_handles: frozenset[str]
     utilization_samples: list[int]
@@ -220,8 +221,7 @@ def _device_modes_are_known(reading: SharedGpuReading) -> bool:
     return (
         _known_mode(reading.mps_mode)
         and _known_mode(reading.mig_mode)
-        and bool(reading.compute_mode.strip())
-        and reading.compute_mode.strip().casefold() != "unknown"
+        and reading.compute_mode.strip().casefold() == "default"
     )
 
 
@@ -272,23 +272,32 @@ _DEFAULT_SHARED_GPU_POLICY = SharedGpuPolicy()
 class SharedAdmissionTracker:
     """Track continuous per-GPU eligibility windows from supplied samples."""
 
-    __slots__ = ("_windows", "policy")
+    __slots__ = ("_last_observed_at", "_windows", "policy")
 
     def __init__(self, policy: SharedGpuPolicy = _DEFAULT_SHARED_GPU_POLICY) -> None:
         self.policy = policy
+        self._last_observed_at: float | None = None
         self._windows: dict[int, _AdmissionWindow] = {}
 
     def observe(
         self, readings: Sequence[SharedGpuReading], now: float
     ) -> tuple[SharedAdmission, ...]:
-        """Observe one complete device snapshot and return mature candidates."""
+        """Return advisory, idempotent candidates from one complete snapshot.
+
+        An admission may be emitted repeatedly.  A caller must recheck it under
+        the PCL lease immediately before launch.
+        """
 
         _require_finite_real("now", now, minimum=0.0)
+        observation_time = float(now)
+        if self._last_observed_at is not None and observation_time <= self._last_observed_at:
+            raise ValueError("now must be strictly increasing across observations")
         readings_by_index: dict[int, SharedGpuReading] = {}
         for reading in readings:
             if reading.index in readings_by_index:
                 raise ValueError(f"duplicate GPU index: {reading.index}")
             readings_by_index[reading.index] = reading
+        self._last_observed_at = observation_time
 
         visible_indices = set(readings_by_index)
         for missing_index in self._windows.keys() - visible_indices:
@@ -303,17 +312,20 @@ class SharedAdmissionTracker:
 
             window = self._windows.get(reading.index)
             if window is None or (
-                float(now) - window.last_seen_at > self.policy.poll_seconds
+                observation_time - window.last_seen_at > self.policy.poll_seconds
                 or reading.external_process_handles != window.baseline_external_process_handles
                 or reading.external_memory_mib - window.baseline_external_memory_mib
                 > self.policy.maximum_external_growth_mib
             ):
-                window = self._new_window(reading, float(now), combined_utilization)
+                window = self._new_window(reading, observation_time, combined_utilization)
                 if window is None:
                     continue
             else:
-                window.utilization_samples.append(combined_utilization)
-                window.last_seen_at = float(now)
+                self._record_utilization(
+                    window,
+                    now=observation_time,
+                    combined_utilization=combined_utilization,
+                )
 
             utilization_median = float(median(window.utilization_samples))
             utilization_peak = max(window.utilization_samples)
@@ -323,14 +335,14 @@ class SharedAdmissionTracker:
             ):
                 self._windows.pop(reading.index, None)
                 continue
-            if float(now) - window.started_at < self.policy.admission_window_seconds:
+            if observation_time - window.started_at < self.policy.admission_window_seconds:
                 continue
 
             candidates.append(
                 (
                     SharedAdmission(
                         gpu_index=reading.index,
-                        admitted_at=float(now),
+                        admitted_at=observation_time,
                         launch_free_memory_mib=reading.free_memory_mib,
                         baseline_external_memory_mib=window.baseline_external_memory_mib,
                         baseline_external_process_handles=(
@@ -367,9 +379,32 @@ class SharedAdmissionTracker:
         window = _AdmissionWindow(
             started_at=now,
             last_seen_at=now,
+            last_bucket_index=0,
             baseline_external_memory_mib=reading.external_memory_mib,
             baseline_external_process_handles=reading.external_process_handles,
             utilization_samples=[combined_utilization],
         )
         self._windows[reading.index] = window
         return window
+
+    def _record_utilization(
+        self,
+        window: _AdmissionWindow,
+        *,
+        now: float,
+        combined_utilization: int,
+    ) -> None:
+        bucket_index = int((now - window.started_at) // self.policy.poll_seconds)
+        if bucket_index == window.last_bucket_index:
+            window.utilization_samples[-1] = max(
+                window.utilization_samples[-1], combined_utilization
+            )
+        else:
+            window.utilization_samples.append(combined_utilization)
+            window.last_bucket_index = bucket_index
+            maximum_bucket_values = (
+                self.policy.admission_window_seconds + self.policy.poll_seconds - 1
+            ) // self.policy.poll_seconds + 1
+            if len(window.utilization_samples) > maximum_bucket_values:
+                del window.utilization_samples[:-maximum_bucket_values]
+        window.last_seen_at = now

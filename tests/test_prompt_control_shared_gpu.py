@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import math
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+
+if TYPE_CHECKING:
+    from promptcontrollab.prompt_control_shared_gpu import SharedAdmission, SharedGpuReading
+
+_DEFAULT_READING_HANDLES = frozenset({"tenant-a"})
+_DEFAULT_ADMISSION_HANDLES = frozenset({"tenant-a", "tenant-b"})
 
 
 def test_shared_gpu_policy_has_frozen_defaults() -> None:
@@ -97,7 +104,40 @@ def test_shared_gpu_policy_rejects_inconsistent_thresholds(
         SharedGpuPolicy(**overrides)
 
 
-def _reading(**overrides: object) -> object:
+def _reading(
+    *,
+    index: int = 0,
+    total_memory_mib: int = 81920,
+    free_memory_mib: int = 65536,
+    gpu_util_percent: int = 10,
+    memory_util_percent: int = 20,
+    external_memory_mib: int = 8192,
+    external_process_handles: frozenset[str] = _DEFAULT_READING_HANDLES,
+    mps_mode: str = "disabled",
+    mig_mode: str = "not_supported",
+    compute_mode: str = "default",
+    health: str = "ok",
+    pcl_lease_held: bool = False,
+) -> SharedGpuReading:
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuReading
+
+    return SharedGpuReading(
+        index=index,
+        total_memory_mib=total_memory_mib,
+        free_memory_mib=free_memory_mib,
+        gpu_util_percent=gpu_util_percent,
+        memory_util_percent=memory_util_percent,
+        external_memory_mib=external_memory_mib,
+        external_process_handles=external_process_handles,
+        mps_mode=mps_mode,
+        mig_mode=mig_mode,
+        compute_mode=compute_mode,
+        health=health,
+        pcl_lease_held=pcl_lease_held,
+    )
+
+
+def _invalid_reading(field_name: str, value: object) -> SharedGpuReading:
     from promptcontrollab.prompt_control_shared_gpu import SharedGpuReading
 
     values: dict[str, object] = {
@@ -107,14 +147,15 @@ def _reading(**overrides: object) -> object:
         "gpu_util_percent": 10,
         "memory_util_percent": 20,
         "external_memory_mib": 8192,
-        "external_process_handles": frozenset({"tenant-a"}),
+        "external_process_handles": _DEFAULT_READING_HANDLES,
         "mps_mode": "disabled",
         "mig_mode": "not_supported",
         "compute_mode": "default",
         "health": "ok",
+        "pcl_lease_held": False,
     }
-    values.update(overrides)
-    return SharedGpuReading(**values)
+    values[field_name] = value
+    return SharedGpuReading(**cast(dict[str, Any], values))
 
 
 def test_shared_gpu_reading_is_frozen_and_accepts_consistent_values() -> None:
@@ -125,7 +166,7 @@ def test_shared_gpu_reading_is_frozen_and_accepts_consistent_values() -> None:
     assert reading.pcl_lease_held is False
     assert not hasattr(reading, "__dict__")
     with pytest.raises(FrozenInstanceError):
-        reading.free_memory_mib = 0  # type: ignore[attr-defined,misc]
+        reading.free_memory_mib = 0  # type: ignore[misc]
 
 
 @pytest.mark.parametrize(
@@ -149,7 +190,7 @@ def test_shared_gpu_reading_rejects_invalid_ranges_and_types(
     field_name: str, value: object
 ) -> None:
     with pytest.raises(ValueError, match=field_name):
-        _reading(**{field_name: value})
+        _invalid_reading(field_name, value)
 
 
 def test_shared_gpu_reading_rejects_inconsistent_external_memory() -> None:
@@ -172,7 +213,7 @@ def test_shared_gpu_reading_rejects_invalid_metadata(
     field_name: str, value: object
 ) -> None:
     with pytest.raises(ValueError, match=field_name):
-        _reading(**{field_name: value})
+        _invalid_reading(field_name, value)
 
 
 def test_shared_admission_is_frozen_and_validated() -> None:
@@ -194,29 +235,19 @@ def test_shared_admission_is_frozen_and_validated() -> None:
     with pytest.raises(FrozenInstanceError):
         admission.gpu_index = 1  # type: ignore[misc]
 
-    invalid_values = [
-        {"gpu_index": True},
-        {"admitted_at": math.inf},
-        {"launch_free_memory_mib": -1},
-        {"baseline_external_memory_mib": -1},
-        {"baseline_external_process_handles": {"tenant-a"}},
-        {"process_cap_mib": -1},
-        {"utilization_median_percent": math.nan},
-        {"utilization_peak_percent": 101},
+    invalid_values: list[tuple[str, object]] = [
+        ("gpu_index", True),
+        ("admitted_at", math.inf),
+        ("launch_free_memory_mib", -1),
+        ("baseline_external_memory_mib", -1),
+        ("baseline_external_process_handles", {"tenant-a"}),
+        ("process_cap_mib", -1),
+        ("utilization_median_percent", math.nan),
+        ("utilization_peak_percent", 101),
     ]
-    base = {
-        "gpu_index": 0,
-        "admitted_at": 600.0,
-        "launch_free_memory_mib": 65536,
-        "baseline_external_memory_mib": 8192,
-        "baseline_external_process_handles": frozenset({"tenant-a"}),
-        "process_cap_mib": 45056,
-        "utilization_median_percent": 20.0,
-        "utilization_peak_percent": 30,
-    }
-    for overrides in invalid_values:
+    for field_name, value in invalid_values:
         with pytest.raises(ValueError):
-            SharedAdmission(**(base | overrides))
+            _invalid_admission(field_name, value)
 
 
 @pytest.mark.parametrize(
@@ -304,6 +335,73 @@ def test_poll_gap_resets_only_when_it_is_greater_than_poll_seconds() -> None:
     assert gapped.observe([_reading()], now=6.0) == ()
     assert gapped.observe([_reading()], now=11.0) == ()
     assert [item.gpu_index for item in gapped.observe([_reading()], now=16.0)] == [0]
+
+
+@pytest.mark.parametrize("invalid_now", [5.0, 4.0])
+def test_nonincreasing_global_time_is_rejected_before_window_mutation(
+    invalid_now: float,
+) -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    tracker = SharedAdmissionTracker(
+        SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    )
+    assert tracker.observe([_reading()], now=5.0) == ()
+
+    with pytest.raises(ValueError, match=r"now.*strictly increasing"):
+        tracker.observe([_reading(pcl_lease_held=True)], now=invalid_now)
+
+    assert tracker.observe([_reading()], now=10.0) == ()
+    assert [item.gpu_index for item in tracker.observe([_reading()], now=15.0)] == [0]
+
+
+def test_oversampling_low_utilization_cannot_dilute_a_same_bucket_high() -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    tracker = SharedAdmissionTracker(
+        SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    )
+    for now in (0.0, 1.0, 2.0):
+        assert tracker.observe([_reading(gpu_util_percent=20)], now=now) == ()
+    assert tracker.observe([_reading(gpu_util_percent=60)], now=3.0) == ()
+    for now in (4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0):
+        assert tracker.observe([_reading(gpu_util_percent=20)], now=now) == ()
+
+
+def test_admission_utilization_history_remains_bucket_bounded() -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    policy = SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    tracker = SharedAdmissionTracker(policy)
+    assert tracker.observe([_reading()], now=0.0) == ()
+    for now in range(5, 105, 5):
+        tracker.observe([_reading()], now=float(now))
+
+    maximum_bucket_values = math.ceil(
+        policy.admission_window_seconds / policy.poll_seconds
+    ) + 1
+    assert len(tracker._windows[0].utilization_samples) <= maximum_bucket_values
+
+
+def test_repeated_admission_is_documented_as_advisory_and_lease_rechecked() -> None:
+    import inspect
+
+    from promptcontrollab.prompt_control_shared_gpu import SharedAdmissionTracker
+
+    documentation = inspect.getdoc(SharedAdmissionTracker.observe) or ""
+
+    assert "advisory" in documentation.casefold()
+    assert "idempotent" in documentation.casefold()
+    assert "lease" in documentation.casefold()
 
 
 def test_insufficient_free_memory_resets_the_window() -> None:
@@ -403,18 +501,18 @@ def test_single_peak_burst_above_threshold_prevents_admission() -> None:
 
 
 @pytest.mark.parametrize(
-    ("field_name", "value"),
+    "reading",
     [
-        ("mps_mode", "unknown"),
-        ("mig_mode", "UNKNOWN"),
-        ("compute_mode", "unknown"),
-        ("compute_mode", "  "),
-        ("health", "unknown"),
-        ("health", "degraded"),
+        _reading(mps_mode="unknown"),
+        _reading(mig_mode="UNKNOWN"),
+        _reading(compute_mode="unknown"),
+        _reading(compute_mode="  "),
+        _reading(health="unknown"),
+        _reading(health="degraded"),
     ],
 )
 def test_unknown_or_unhealthy_device_fields_are_ineligible(
-    field_name: str, value: str
+    reading: SharedGpuReading,
 ) -> None:
     from promptcontrollab.prompt_control_shared_gpu import (
         SharedAdmissionTracker,
@@ -425,21 +523,21 @@ def test_unknown_or_unhealthy_device_fields_are_ineligible(
         SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
     )
 
-    assert tracker.observe([_reading(**{field_name: value})], now=0.0) == ()
-    assert tracker.observe([_reading(**{field_name: value})], now=10.0) == ()
+    assert tracker.observe([reading], now=0.0) == ()
+    assert tracker.observe([reading], now=10.0) == ()
 
 
 @pytest.mark.parametrize(
-    ("field_name", "value"),
+    "invalid_reading",
     [
-        ("mps_mode", "unknown"),
-        ("mig_mode", "unknown"),
-        ("compute_mode", "unknown"),
-        ("health", "degraded"),
+        _reading(mps_mode="unknown"),
+        _reading(mig_mode="unknown"),
+        _reading(compute_mode="unknown"),
+        _reading(health="degraded"),
     ],
 )
 def test_unknown_or_unhealthy_mid_window_reading_forces_a_fresh_window(
-    field_name: str, value: str
+    invalid_reading: SharedGpuReading,
 ) -> None:
     from promptcontrollab.prompt_control_shared_gpu import (
         SharedAdmissionTracker,
@@ -451,10 +549,43 @@ def test_unknown_or_unhealthy_mid_window_reading_forces_a_fresh_window(
     )
 
     assert tracker.observe([_reading()], now=0.0) == ()
-    assert tracker.observe([_reading(**{field_name: value})], now=5.0) == ()
+    assert tracker.observe([invalid_reading], now=5.0) == ()
     assert tracker.observe([_reading()], now=10.0) == ()
     assert tracker.observe([_reading()], now=15.0) == ()
     assert [item.gpu_index for item in tracker.observe([_reading()], now=20.0)] == [0]
+
+
+@pytest.mark.parametrize("compute_mode", ["exclusive_process", "prohibited", "arbitrary"])
+def test_nondefault_compute_modes_are_never_admission_eligible(compute_mode: str) -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    tracker = SharedAdmissionTracker(
+        SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    )
+
+    assert tracker.observe([_reading(compute_mode=compute_mode)], now=0.0) == ()
+    assert tracker.observe([_reading(compute_mode=compute_mode)], now=5.0) == ()
+    assert tracker.observe([_reading(compute_mode=compute_mode)], now=10.0) == ()
+
+
+@pytest.mark.parametrize("compute_mode", ["exclusive_process", "prohibited", "arbitrary"])
+def test_nondefault_compute_modes_trigger_a_boundary_stop(compute_mode: str) -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedGpuPolicy,
+        boundary_stop_reason,
+    )
+
+    assert (
+        boundary_stop_reason(
+            _admission(),
+            _reading(compute_mode=compute_mode),
+            SharedGpuPolicy(),
+        )
+        == "unknown_device_mode"
+    )
 
 
 def test_competing_pcl_lease_resets_the_window() -> None:
@@ -571,7 +702,32 @@ def test_observe_rejects_duplicate_gpu_indices_and_invalid_time() -> None:
         tracker.observe([], now=True)
 
 
-def _admission(**overrides: object) -> object:
+def _admission(
+    *,
+    gpu_index: int = 0,
+    admitted_at: float = 600.0,
+    launch_free_memory_mib: int = 65536,
+    baseline_external_memory_mib: int = 8192,
+    baseline_external_process_handles: frozenset[str] = _DEFAULT_ADMISSION_HANDLES,
+    process_cap_mib: int = 45056,
+    utilization_median_percent: float = 20.0,
+    utilization_peak_percent: int = 30,
+) -> SharedAdmission:
+    from promptcontrollab.prompt_control_shared_gpu import SharedAdmission
+
+    return SharedAdmission(
+        gpu_index=gpu_index,
+        admitted_at=admitted_at,
+        launch_free_memory_mib=launch_free_memory_mib,
+        baseline_external_memory_mib=baseline_external_memory_mib,
+        baseline_external_process_handles=baseline_external_process_handles,
+        process_cap_mib=process_cap_mib,
+        utilization_median_percent=utilization_median_percent,
+        utilization_peak_percent=utilization_peak_percent,
+    )
+
+
+def _invalid_admission(field_name: str, value: object) -> SharedAdmission:
     from promptcontrollab.prompt_control_shared_gpu import SharedAdmission
 
     values: dict[str, object] = {
@@ -579,47 +735,46 @@ def _admission(**overrides: object) -> object:
         "admitted_at": 600.0,
         "launch_free_memory_mib": 65536,
         "baseline_external_memory_mib": 8192,
-        "baseline_external_process_handles": frozenset({"tenant-a", "tenant-b"}),
+        "baseline_external_process_handles": _DEFAULT_ADMISSION_HANDLES,
         "process_cap_mib": 45056,
         "utilization_median_percent": 20.0,
         "utilization_peak_percent": 30,
     }
-    values.update(overrides)
-    return SharedAdmission(**values)
+    values[field_name] = value
+    return SharedAdmission(**cast(dict[str, Any], values))
 
 
 @pytest.mark.parametrize(
-    ("reading_overrides", "expected"),
+    ("reading", "expected"),
     [
-        ({"index": 1}, "gpu_index_mismatch"),
-        ({"free_memory_mib": 10239}, "emergency_free_memory"),
+        (_reading(index=1), "gpu_index_mismatch"),
+        (_reading(free_memory_mib=10239), "emergency_free_memory"),
         (
-            {"free_memory_mib": 60000, "external_memory_mib": 16385},
+            _reading(free_memory_mib=60000, external_memory_mib=16385),
             "external_memory_growth",
         ),
         (
-            {"external_process_handles": frozenset({"tenant-a", "tenant-b", "tenant-c"})},
+            _reading(
+                external_process_handles=frozenset({"tenant-a", "tenant-b", "tenant-c"})
+            ),
             "new_external_process",
         ),
-        ({"mps_mode": "unknown"}, "unknown_device_mode"),
-        ({"mig_mode": "unexpected"}, "unknown_device_mode"),
-        ({"compute_mode": ""}, "unknown_device_mode"),
-        ({"compute_mode": "unknown"}, "unknown_device_mode"),
-        ({"health": "degraded"}, "unhealthy_device"),
+        (_reading(mps_mode="unknown"), "unknown_device_mode"),
+        (_reading(mig_mode="unexpected"), "unknown_device_mode"),
+        (_reading(compute_mode=""), "unknown_device_mode"),
+        (_reading(compute_mode="unknown"), "unknown_device_mode"),
+        (_reading(health="degraded"), "unhealthy_device"),
     ],
 )
 def test_boundary_stop_reason_reports_each_semantic_boundary(
-    reading_overrides: dict[str, object], expected: str
+    reading: SharedGpuReading, expected: str
 ) -> None:
     from promptcontrollab.prompt_control_shared_gpu import (
         SharedGpuPolicy,
         boundary_stop_reason,
     )
 
-    assert (
-        boundary_stop_reason(_admission(), _reading(**reading_overrides), SharedGpuPolicy())
-        == expected
-    )
+    assert boundary_stop_reason(_admission(), reading, SharedGpuPolicy()) == expected
 
 
 def test_boundary_allows_threshold_equality_and_disappearing_cotenant() -> None:
@@ -634,7 +789,7 @@ def test_boundary_allows_threshold_equality_and_disappearing_cotenant() -> None:
         external_process_handles=frozenset({"tenant-a"}),
         mps_mode="DISABLED",
         mig_mode="Not_Supported",
-        compute_mode="exclusive_process",
+        compute_mode="DEFAULT",
         health="Ok",
     )
 
@@ -644,6 +799,24 @@ def test_boundary_allows_threshold_equality_and_disappearing_cotenant() -> None:
 def test_ephemeral_handles_have_no_generic_serialization_surface() -> None:
     assert not hasattr(_reading(), "to_dict")
     assert not hasattr(_admission(), "to_dict")
+
+
+def test_ephemeral_handles_are_redacted_from_repr_and_assertion_output() -> None:
+    reading_handle = "private-reading-handle-7348"
+    reading = _reading(external_process_handles=frozenset({reading_handle}))
+    assert reading_handle not in repr(reading)
+    with pytest.raises(AssertionError) as reading_assertion:
+        assert reading == replace(reading, index=1)
+    assert reading_handle not in str(reading_assertion.value)
+
+    admission_handle = "private-admission-handle-9152"
+    admission = _admission(
+        baseline_external_process_handles=frozenset({admission_handle})
+    )
+    assert admission_handle not in repr(admission)
+    with pytest.raises(AssertionError) as admission_assertion:
+        assert admission == replace(admission, gpu_index=1)
+    assert admission_handle not in str(admission_assertion.value)
 
 
 def test_shared_gpu_source_has_no_mutating_or_process_control_surface() -> None:
