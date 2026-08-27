@@ -98,8 +98,15 @@ def test_gpu_reading_keeps_legacy_construction_and_validates_enriched_memory() -
     )
     assert enriched.total_memory_mib == enriched.memory_used_mib + enriched.free_memory_mib
 
+    reserved_gap = _reading(memory=20, total_memory_mib=100, free_memory_mib=79)
+    assert (
+        reserved_gap.total_memory_mib
+        - reserved_gap.memory_used_mib
+        - reserved_gap.free_memory_mib
+        == 1
+    )
     with pytest.raises(ValueError, match=r"total.*used.*free"):
-        _reading(memory=20, total_memory_mib=100, free_memory_mib=79)
+        _reading(memory=20, total_memory_mib=100, free_memory_mib=81)
     with pytest.raises(ValueError, match="external_memory_mib"):
         _reading(
             memory=20,
@@ -177,10 +184,37 @@ def test_system_gpu_snapshot_aggregates_external_memory_and_excludes_this_proces
     assert readings[1].compute_processes == ("333:other",)
 
 
+def test_system_gpu_snapshot_accepts_driver_reserved_gap_without_counting_it_free() -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import system_gpu_snapshot
+
+    responses = iter(
+        (
+            subprocess.CompletedProcess(
+                [],
+                0,
+                "0, GPU-a, 81920, 8192, 72845, 0, 0, Disabled, Default, 0\n",
+                "",
+            ),
+            subprocess.CompletedProcess([], 0, "", ""),
+        )
+    )
+
+    reading = system_gpu_snapshot(
+        run=lambda *_args, **_kwargs: next(responses),
+        current_pid=222,
+        mps_mode="disabled",
+    )[0]
+
+    assert reading.total_memory_mib == 81920
+    assert reading.memory_used_mib == 8192
+    assert reading.free_memory_mib == 72845
+    assert reading.total_memory_mib - reading.memory_used_mib - reading.free_memory_mib == 883
+
+
 @pytest.mark.parametrize(
     ("gpu_output", "process_output", "process_returncode"),
     [
-        ("0, GPU-a, 100, 40, 59, 0, 0, Disabled, Default, 0\n", "", 0),
+        ("0, GPU-a, 100, 40, 61, 0, 0, Disabled, Default, 0\n", "", 0),
         ("0, GPU-a, 100, 40, 60, 0, 0, Disabled, Unknown, 0\n", "", 0),
         (
             "0, GPU-a, 100, 40, 60, 0, 0, Disabled, Default, 0\n",

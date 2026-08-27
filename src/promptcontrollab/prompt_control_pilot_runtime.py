@@ -76,8 +76,8 @@ class GpuReading:
             raise ValueError("total_memory_mib must be positive for enriched telemetry")
         if self.memory_used_mib < 0 or self.free_memory_mib < 0:
             raise ValueError("used and free GPU memory must be non-negative")
-        if self.total_memory_mib != self.memory_used_mib + self.free_memory_mib:
-            raise ValueError("total GPU memory must equal used plus free memory")
+        if self.memory_used_mib + self.free_memory_mib > self.total_memory_mib:
+            raise ValueError("total GPU memory must be at least used plus free memory")
         if not 0 <= self.external_memory_mib <= self.memory_used_mib:
             raise ValueError("external_memory_mib must be between zero and used memory")
 
@@ -1254,7 +1254,7 @@ def _parse_gpu_snapshot(
             not uuid
             or uuid in devices
             or index in indices
-            or total_memory != used_memory + free_memory
+            or used_memory + free_memory > total_memory
             or mig_mode == "unknown"
             or compute_mode == "unknown"
         ):
