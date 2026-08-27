@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import importlib
+import json
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -799,6 +801,118 @@ def test_snapshot_reaching_next_deadline_does_not_duplicate_tracker_timestamp() 
     assert snapshot_times == [0.0, 10.0, 15.0]
 
 
+def test_shared_launch_rejects_final_snapshot_finishing_after_deadline(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshot_calls = [0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshot_calls[0] += 1
+        if snapshot_calls[0] == 3:
+            clock[0] = 3.0
+        return (_shared_ready_reading(),)
+
+    with pytest.raises(RuntimeError, match="deadline"):
+        acquire_shared_gpu_lease(
+            lock_root=tmp_path,
+            snapshot=snapshot,
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+        )
+
+    assert snapshot_calls[0] == 3
+    with ExclusiveFileLock(tmp_path / "host-queue.lock"), ExclusiveFileLock(
+        tmp_path / "gpu-0.lock"
+    ):
+        pass
+
+
+def test_shared_launch_rejects_queue_lock_acquired_after_deadline(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        ExclusiveFileLock,
+        acquire_shared_gpu_lease,
+    )
+    from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
+
+    clock = [0.0]
+    snapshot_calls = [0]
+    after_admission_reads = [0]
+
+    def snapshot() -> tuple[GpuReading, ...]:
+        snapshot_calls[0] += 1
+        return (_shared_ready_reading(),)
+
+    def monotonic() -> float:
+        if snapshot_calls[0] == 2:
+            after_admission_reads[0] += 1
+            if after_admission_reads[0] > 1:
+                return 3.0
+        return clock[0]
+
+    with pytest.raises(RuntimeError, match="deadline"):
+        acquire_shared_gpu_lease(
+            lock_root=tmp_path,
+            snapshot=snapshot,
+            monotonic=monotonic,
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+            total_deadline_seconds=2,
+            policy=SharedGpuPolicy(admission_window_seconds=1, poll_seconds=1),
+        )
+
+    assert snapshot_calls[0] == 2
+    with ExclusiveFileLock(tmp_path / "host-queue.lock"), ExclusiveFileLock(
+        tmp_path / "gpu-0.lock"
+    ):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("post_sleep_time", "error"),
+    [(0.0, "advance"), (-1.0, "backwards")],
+)
+def test_queue_lock_wait_rejects_nonadvancing_and_backwards_clocks(
+    tmp_path: Path,
+    post_sleep_time: float,
+    error: str,
+) -> None:
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    path = tmp_path / "host-queue.lock"
+    owner = runtime.ExclusiveFileLock(path).acquire()
+    clock = [0.0]
+    sleeps = [0]
+
+    def sleep(_seconds: float) -> None:
+        sleeps[0] += 1
+        if sleeps[0] > 1:
+            raise AssertionError("lock wait spun on an invalid clock")
+        clock[0] = post_sleep_time
+
+    try:
+        with pytest.raises(RuntimeError, match=error):
+            runtime._acquire_lock_until(
+                runtime.ExclusiveFileLock(path),
+                monotonic=lambda: clock[0],
+                sleep=sleep,
+                final_deadline=1.0,
+            )
+    finally:
+        owner.release()
+
+    assert sleeps[0] == 1
+
+
 def test_process_memory_cap_sets_before_readback_and_accepts_small_numeric_noise() -> None:
     from promptcontrollab.prompt_control_pilot_runtime import apply_process_memory_cap
 
@@ -887,7 +1001,7 @@ def test_torch_memory_cap_uses_public_setter_and_getter_on_visible_device(
     assert calls == [("set", 0.5), ("device", 0), ("read-device", 0)]
 
 
-def test_torch_memory_cap_accepts_public_setter_ack_when_getter_is_absent(
+def test_torch_memory_cap_fails_closed_when_public_getter_is_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import promptcontrollab.prompt_control_pilot_runtime as runtime
@@ -902,15 +1016,13 @@ def test_torch_memory_cap_accepts_public_setter_ack_when_getter_is_absent(
     )
     monkeypatch.setattr(importlib, "import_module", lambda name: fake_torch)
 
-    assert (
+    with pytest.raises(RuntimeError, match="getter"):
         runtime.apply_torch_process_memory_cap(
             total_memory_mib=80000,
             cap_mib=40000,
             device=0,
         )
-        == 0.5
-    )
-    assert calls == [(0.5, 0)]
+    assert calls == []
 
 
 def test_persistent_gpu_budget_meters_add_each_workers_elapsed_time(
@@ -996,6 +1108,156 @@ def test_persistent_gpu_budget_meter_start_checks_ceiling_and_state_boundaries(
         fresh.start()
 
 
+def test_gpu_budget_v1_is_readable_and_first_mutation_upgrades_to_v2(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import PersistentGpuBudgetLedger
+
+    path = tmp_path / "runtime_budget.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "prompt_control_lab.internal_gpu_budget.v1",
+                "completed_gpu_seconds": 10.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ledger = PersistentGpuBudgetLedger(path)
+
+    assert ledger.read_completed_seconds() == 10.0
+    assert ledger.read_committed_seconds() == 10.0
+    assert ledger.reserve_seconds(5.0) == 5.0
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload == {
+        "schema": "prompt_control_lab.internal_gpu_budget.v2",
+        "completed_gpu_seconds": 10.0,
+        "reserved_gpu_seconds": 5.0,
+    }
+
+
+def test_gpu_budget_reserve_charge_release_and_forfeit_are_atomic(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import PersistentGpuBudgetLedger
+
+    ledger = PersistentGpuBudgetLedger(tmp_path / "runtime_budget.json")
+
+    assert ledger.reserve_seconds(30.0) == 30.0
+    assert ledger.read_committed_seconds() == 30.0
+    assert ledger.charge_reserved_seconds(10.0) == 10.0
+    assert ledger.read_reserved_seconds() == 20.0
+    assert ledger.read_committed_seconds() == 30.0
+    assert ledger.release_reserved_seconds(5.0) == 15.0
+    assert ledger.read_committed_seconds() == 25.0
+    assert ledger.forfeit_abandoned_reservations() == 25.0
+    assert ledger.read_completed_seconds() == 25.0
+    assert ledger.read_reserved_seconds() == 0.0
+
+
+def test_gpu_budget_add_and_reserve_reject_crossing_committed_ceiling(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_TOTAL_GPU_SECONDS,
+        PersistentGpuBudgetLedger,
+    )
+
+    ledger = PersistentGpuBudgetLedger(tmp_path / "runtime_budget.json")
+    ledger.reserve_seconds(FROZEN_TOTAL_GPU_SECONDS - 1.0)
+
+    with pytest.raises(RuntimeError, match="72 GPU-hour"):
+        ledger.add_completed_seconds(2.0)
+    with pytest.raises(RuntimeError, match="72 GPU-hour"):
+        ledger.reserve_seconds(2.0)
+    assert ledger.read_committed_seconds() == FROZEN_TOTAL_GPU_SECONDS - 1.0
+
+
+def test_near_ceiling_concurrent_meter_starts_reserve_only_one_session(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_TOTAL_GPU_SECONDS,
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+        PilotBudget,
+    )
+
+    path = tmp_path / "runtime_budget.json"
+    session_seconds = PilotBudget().per_job_hours * 60.0 * 60.0
+    completed = FROZEN_TOTAL_GPU_SECONDS - 1.5 * session_seconds
+    PersistentGpuBudgetLedger(path).add_completed_seconds(completed)
+
+    def try_start(_: int) -> PersistentGpuBudgetMeter | None:
+        meter = PersistentGpuBudgetMeter(
+            PersistentGpuBudgetLedger(path),
+            monotonic=lambda: 0.0,
+        )
+        try:
+            return meter.start()
+        except RuntimeError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = tuple(pool.map(try_start, range(2)))
+
+    started = tuple(meter for meter in results if meter is not None)
+    assert len(started) == 1
+    assert PersistentGpuBudgetLedger(path).read_committed_seconds() == (
+        completed + session_seconds
+    )
+    started[0].close()
+    assert PersistentGpuBudgetLedger(path).read_committed_seconds() == completed
+
+
+def test_crashed_meter_reservation_persists_and_supervisor_can_forfeit_it(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        FROZEN_TOTAL_GPU_SECONDS,
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+        PilotBudget,
+    )
+
+    path = tmp_path / "runtime_budget.json"
+    session_seconds = PilotBudget().per_job_hours * 60.0 * 60.0
+    ledger = PersistentGpuBudgetLedger(path)
+    ledger.add_completed_seconds(FROZEN_TOTAL_GPU_SECONDS - session_seconds)
+    crashed = PersistentGpuBudgetMeter(ledger, monotonic=lambda: 0.0).start()
+    del crashed
+
+    recovered = PersistentGpuBudgetLedger(path)
+    assert recovered.read_reserved_seconds() == session_seconds
+    assert recovered.read_committed_seconds() == FROZEN_TOTAL_GPU_SECONDS
+    with pytest.raises(RuntimeError, match="72 GPU-hour"):
+        PersistentGpuBudgetMeter(recovered, monotonic=lambda: 0.0).start()
+
+    assert recovered.forfeit_abandoned_reservations() == FROZEN_TOTAL_GPU_SECONDS
+    assert recovered.read_reserved_seconds() == 0.0
+
+
+def test_meter_overrun_consumes_remaining_reservation_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        PersistentGpuBudgetLedger,
+        PersistentGpuBudgetMeter,
+    )
+
+    ledger = PersistentGpuBudgetLedger(tmp_path / "runtime_budget.json")
+    clock = [0.0]
+    meter = PersistentGpuBudgetMeter(
+        ledger,
+        monotonic=lambda: clock[0],
+        reservation_seconds=5.0,
+    ).start()
+    clock[0] = 6.0
+
+    with pytest.raises(RuntimeError, match="reservation"):
+        meter.checkpoint()
+
+    assert ledger.read_completed_seconds() == 5.0
+    assert ledger.read_reserved_seconds() == 0.0
+
+
 def test_frozen_gpu_policy_rejects_processes_limits_and_unknown_modes() -> None:
     from promptcontrollab.prompt_control_pilot_runtime import (
         FROZEN_GPU_POLICY,
@@ -1070,6 +1332,97 @@ def test_scheduler_is_preferred_and_file_lease_prevents_gpu_competition(
     path.write_text("99999999", encoding="ascii")
     with ExclusiveFileLock(path):
         assert path.exists()
+
+
+def test_kernel_lock_file_persists_and_stale_metadata_is_not_ownership(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import ExclusiveFileLock
+
+    path = tmp_path / "gpu-0.lock"
+    path.write_text("stale diagnostic metadata", encoding="ascii")
+
+    with ExclusiveFileLock(path):
+        assert path.exists()
+
+    assert path.exists()
+    with ExclusiveFileLock(path):
+        pass
+
+
+def test_kernel_lock_contends_across_threads(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import ExclusiveFileLock
+
+    path = tmp_path / "thread.lock"
+    owner = ExclusiveFileLock(path).acquire()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            contender = pool.submit(ExclusiveFileLock(path).acquire)
+            with pytest.raises(RuntimeError, match="already held"):
+                contender.result()
+    finally:
+        owner.release()
+
+
+def test_kernel_lock_contends_across_processes(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import ExclusiveFileLock
+
+    path = tmp_path / "process.lock"
+    child_script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd() / "src"))
+from promptcontrollab.prompt_control_pilot_runtime import ExclusiveFileLock
+lock = ExclusiveFileLock(Path(sys.argv[1])).acquire()
+print("locked", flush=True)
+sys.stdin.readline()
+lock.release()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_script, str(path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "locked"
+        with pytest.raises(RuntimeError, match="already held"):
+            ExclusiveFileLock(path).acquire()
+    finally:
+        if child.poll() is None and child.stdin is not None:
+            child.stdin.write("release\n")
+            child.stdin.flush()
+        child.wait(timeout=10)
+
+    assert child.stderr is not None
+    assert child.returncode == 0, child.stderr.read()
+    with ExclusiveFileLock(path):
+        pass
+
+
+def test_lock_metadata_failure_releases_kernel_ownership(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_runtime import ExclusiveFileLock
+
+    path = tmp_path / "metadata.lock"
+
+    def fail_metadata(_descriptor: int) -> None:
+        raise OSError("injected metadata failure")
+
+    with pytest.raises(OSError, match="injected metadata failure"):
+        ExclusiveFileLock(path, metadata_writer=fail_metadata).acquire()
+
+    with ExclusiveFileLock(path):
+        pass
+
+
+def test_runtime_locking_has_no_pid_reclamation_or_process_signal() -> None:
+    import inspect
+
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    source = inspect.getsource(runtime)
+    assert "_stale_lock_owner" not in source
+    assert "os.kill" not in source
 
 
 def test_budget_and_retry_are_frozen() -> None:

@@ -131,6 +131,7 @@ class PilotBudget:
 
 
 FROZEN_TOTAL_GPU_SECONDS = PilotBudget().total_gpu_hours * 60.0 * 60.0
+FROZEN_SESSION_GPU_SECONDS = PilotBudget().per_job_hours * 60.0 * 60.0
 
 
 class ExternalGpuJobError(RuntimeError):
@@ -141,49 +142,52 @@ ExternalGpuJob = ExternalGpuJobError
 
 
 class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
-    """Small cross-process exclusive lock using atomic file creation."""
+    """Cross-process advisory lock whose ownership is released by the kernel."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        metadata_writer: Callable[[int], None] | None = None,
+    ) -> None:
         self.path = path
         self._descriptor: int | None = None
+        self._metadata_writer = metadata_writer or _write_lock_metadata
 
     def acquire(self) -> ExclusiveFileLock:
+        if self._descriptor is not None:
+            raise RuntimeError(f"lock is already held by this instance: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0)
         try:
             descriptor = os.open(self.path, flags, 0o600)
-        except PermissionError as exc:
-            raise RuntimeError(f"lock is already held: {self.path}") from exc
-        except FileExistsError as exc:
-            if _stale_lock_owner(self.path):
-                with suppress(FileNotFoundError):
-                    self.path.unlink()
-                try:
-                    descriptor = os.open(self.path, flags, 0o600)
-                except FileExistsError as retry_exc:
-                    raise RuntimeError(f"lock is already held: {self.path}") from retry_exc
-            else:
-                raise RuntimeError(f"lock is already held: {self.path}") from exc
-        os.write(descriptor, str(os.getpid()).encode("ascii"))
-        os.fsync(descriptor)
+        except OSError as exc:
+            raise RuntimeError(f"lock file cannot be opened: {self.path}") from exc
+        locked = False
+        try:
+            _ensure_lock_byte(descriptor)
+            _acquire_kernel_lock(descriptor, self.path)
+            locked = True
+            self._metadata_writer(descriptor)
+        except BaseException:
+            if locked:
+                with suppress(OSError):
+                    _release_kernel_lock(descriptor)
+            with suppress(OSError):
+                os.close(descriptor)
+            raise
         self._descriptor = descriptor
         return self
 
     def release(self) -> None:
         if self._descriptor is None:
             return
-        os.close(self._descriptor)
+        descriptor = self._descriptor
         self._descriptor = None
-        for attempt in range(100):
-            try:
-                self.path.unlink()
-                break
-            except FileNotFoundError:
-                break
-            except PermissionError:
-                if attempt == 99:
-                    raise
-                time.sleep(0.001)
+        try:
+            _release_kernel_lock(descriptor)
+        finally:
+            os.close(descriptor)
 
     def __enter__(self) -> ExclusiveFileLock:
         return self.acquire()
@@ -197,10 +201,60 @@ class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
         self.release()
 
 
-class PersistentGpuBudgetLedger:
-    """Cross-worker ledger for completed GPU time; never exported to paper reports."""
+def _ensure_lock_byte(descriptor: int) -> None:
+    if os.fstat(descriptor).st_size > 0:
+        return
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    os.write(descriptor, b"\0")
+    os.fsync(descriptor)
 
-    _SCHEMA = "prompt_control_lab.internal_gpu_budget.v1"
+
+def _acquire_kernel_lock(descriptor: int, path: Path) -> None:
+    try:
+        if os.name == "nt":
+            msvcrt: Any = importlib.import_module("msvcrt")
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl: Any = importlib.import_module("fcntl")
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise RuntimeError(f"lock is already held: {path}") from exc
+
+
+def _release_kernel_lock(descriptor: int) -> None:
+    if os.name == "nt":
+        msvcrt: Any = importlib.import_module("msvcrt")
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl: Any = importlib.import_module("fcntl")
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+def _write_lock_metadata(descriptor: int) -> None:
+    metadata = str(os.getpid()).encode("ascii")
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    os.write(descriptor, metadata)
+    os.ftruncate(descriptor, len(metadata))
+    os.fsync(descriptor)
+
+
+@dataclass(frozen=True, slots=True)
+class _GpuBudgetState:
+    completed_gpu_seconds: float
+    reserved_gpu_seconds: float
+
+    @property
+    def committed_gpu_seconds(self) -> float:
+        return self.completed_gpu_seconds + self.reserved_gpu_seconds
+
+
+class PersistentGpuBudgetLedger:
+    """Cross-worker ledger for completed and fail-safe reserved GPU time."""
+
+    _SCHEMA_V1 = "prompt_control_lab.internal_gpu_budget.v1"
+    _SCHEMA = "prompt_control_lab.internal_gpu_budget.v2"
 
     def __init__(
         self,
@@ -218,23 +272,102 @@ class PersistentGpuBudgetLedger:
 
     def read_completed_seconds(self) -> float:
         with self._locked():
-            return self._read_unlocked()
+            return self._read_unlocked().completed_gpu_seconds
+
+    def read_reserved_seconds(self) -> float:
+        with self._locked():
+            return self._read_unlocked().reserved_gpu_seconds
+
+    def read_committed_seconds(self) -> float:
+        with self._locked():
+            return self._read_unlocked().committed_gpu_seconds
 
     def ensure_can_start(self) -> float:
         with self._locked():
-            completed = self._read_unlocked()
-            if completed >= FROZEN_TOTAL_GPU_SECONDS:
+            state = self._read_unlocked()
+            if state.committed_gpu_seconds >= FROZEN_TOTAL_GPU_SECONDS:
                 raise RuntimeError("the frozen 72 GPU-hour Pilot budget is exhausted")
-            return completed
+            return state.completed_gpu_seconds
 
     def add_completed_seconds(self, seconds: float) -> float:
-        elapsed = float(seconds)
-        if not math.isfinite(elapsed) or elapsed < 0:
-            raise ValueError("completed GPU seconds must be finite and non-negative")
+        elapsed = _validate_gpu_seconds(seconds, label="completed GPU seconds")
         with self._locked():
-            total = self._read_unlocked() + elapsed
-            self._write_unlocked(total)
-            return total
+            state = self._read_unlocked()
+            if state.committed_gpu_seconds + elapsed > FROZEN_TOTAL_GPU_SECONDS:
+                raise RuntimeError("the frozen 72 GPU-hour Pilot budget would be exceeded")
+            updated = _GpuBudgetState(
+                completed_gpu_seconds=state.completed_gpu_seconds + elapsed,
+                reserved_gpu_seconds=state.reserved_gpu_seconds,
+            )
+            self._write_unlocked(updated)
+            return updated.completed_gpu_seconds
+
+    def reserve_seconds(self, seconds: float) -> float:
+        """Atomically reserve a worker slice if it fits under the frozen ceiling."""
+
+        requested = _validate_gpu_seconds(
+            seconds,
+            label="reserved GPU seconds",
+            positive=True,
+        )
+        with self._locked():
+            state = self._read_unlocked()
+            if state.committed_gpu_seconds + requested > FROZEN_TOTAL_GPU_SECONDS:
+                raise RuntimeError("the frozen 72 GPU-hour Pilot budget would be exceeded")
+            updated = _GpuBudgetState(
+                completed_gpu_seconds=state.completed_gpu_seconds,
+                reserved_gpu_seconds=state.reserved_gpu_seconds + requested,
+            )
+            self._write_unlocked(updated)
+            return updated.reserved_gpu_seconds
+
+    def charge_reserved_seconds(self, seconds: float) -> float:
+        """Move elapsed time from the aggregate reservation into completed time."""
+
+        elapsed = _validate_gpu_seconds(seconds, label="charged GPU seconds")
+        with self._locked():
+            state = self._read_unlocked()
+            charged = _bounded_reservation_amount(
+                elapsed,
+                state.reserved_gpu_seconds,
+                operation="charge",
+            )
+            updated = _GpuBudgetState(
+                completed_gpu_seconds=state.completed_gpu_seconds + charged,
+                reserved_gpu_seconds=state.reserved_gpu_seconds - charged,
+            )
+            self._write_unlocked(updated)
+            return updated.completed_gpu_seconds
+
+    def release_reserved_seconds(self, seconds: float) -> float:
+        """Release an unused slice without charging it as completed time."""
+
+        unused = _validate_gpu_seconds(seconds, label="released GPU seconds")
+        with self._locked():
+            state = self._read_unlocked()
+            released = _bounded_reservation_amount(
+                unused,
+                state.reserved_gpu_seconds,
+                operation="release",
+            )
+            updated = _GpuBudgetState(
+                completed_gpu_seconds=state.completed_gpu_seconds,
+                reserved_gpu_seconds=state.reserved_gpu_seconds - released,
+            )
+            self._write_unlocked(updated)
+            return updated.reserved_gpu_seconds
+
+    def forfeit_abandoned_reservations(self) -> float:
+        """Charge all reservations after a supervisor verifies no PCL workers exist."""
+
+        with self._locked():
+            state = self._read_unlocked()
+            updated = _GpuBudgetState(
+                completed_gpu_seconds=state.committed_gpu_seconds,
+                reserved_gpu_seconds=0.0,
+            )
+            self._write_unlocked(updated)
+            return updated.completed_gpu_seconds
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -255,34 +388,42 @@ class PersistentGpuBudgetLedger:
         finally:
             lock.release()
 
-    def _read_unlocked(self) -> float:
+    def _read_unlocked(self) -> _GpuBudgetState:
         if not self.path.exists():
-            return 0.0
+            return _GpuBudgetState(0.0, 0.0)
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("persistent GPU-budget ledger is unreadable") from exc
-        if not isinstance(payload, dict) or set(payload) != {
+        if not isinstance(payload, dict):
+            raise ValueError("persistent GPU-budget ledger has invalid fields")
+        schema = payload.get("schema")
+        if schema == self._SCHEMA_V1 and set(payload) == {
             "schema",
             "completed_gpu_seconds",
         }:
+            completed = _ledger_gpu_seconds(payload.get("completed_gpu_seconds"))
+            state = _GpuBudgetState(completed, 0.0)
+        elif schema == self._SCHEMA and set(payload) == {
+            "schema",
+            "completed_gpu_seconds",
+            "reserved_gpu_seconds",
+        }:
+            completed = _ledger_gpu_seconds(payload.get("completed_gpu_seconds"))
+            reserved = _ledger_gpu_seconds(payload.get("reserved_gpu_seconds"))
+            state = _GpuBudgetState(completed, reserved)
+        else:
             raise ValueError("persistent GPU-budget ledger has invalid fields")
-        value = payload.get("completed_gpu_seconds")
-        if (
-            payload.get("schema") != self._SCHEMA
-            or isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(float(value))
-            or float(value) < 0
-        ):
+        if state.committed_gpu_seconds > FROZEN_TOTAL_GPU_SECONDS:
             raise ValueError("persistent GPU-budget ledger is invalid")
-        return float(value)
+        return state
 
-    def _write_unlocked(self, completed_seconds: float) -> None:
+    def _write_unlocked(self, state: _GpuBudgetState) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": self._SCHEMA,
-            "completed_gpu_seconds": float(completed_seconds),
+            "completed_gpu_seconds": state.completed_gpu_seconds,
+            "reserved_gpu_seconds": state.reserved_gpu_seconds,
         }
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -304,14 +445,50 @@ class PersistentGpuBudgetLedger:
                 temporary.unlink()
 
 
+def _validate_gpu_seconds(
+    seconds: object,
+    *,
+    label: str,
+    positive: bool = False,
+) -> float:
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float):
+        raise ValueError(f"{label} must be finite and non-negative")
+    value = float(seconds)
+    if not math.isfinite(value) or value < 0 or (positive and value == 0):
+        qualifier = "positive" if positive else "non-negative"
+        raise ValueError(f"{label} must be finite and {qualifier}")
+    return value
+
+
+def _ledger_gpu_seconds(value: object) -> float:
+    try:
+        return _validate_gpu_seconds(value, label="ledger GPU seconds")
+    except ValueError as exc:
+        raise ValueError("persistent GPU-budget ledger is invalid") from exc
+
+
+def _bounded_reservation_amount(
+    requested: float,
+    available: float,
+    *,
+    operation: str,
+) -> float:
+    if requested <= available:
+        return requested
+    if math.isclose(requested, available, rel_tol=1e-12, abs_tol=1e-9):
+        return available
+    raise RuntimeError(f"cannot {operation} more GPU time than is reserved")
+
+
 class PersistentGpuBudgetMeter(AbstractContextManager["PersistentGpuBudgetMeter"]):
-    """Incrementally charge one worker's own elapsed GPU time to a shared ledger."""
+    """Reserve a worker slice and incrementally move its elapsed time to completed."""
 
     def __init__(
         self,
         ledger: PersistentGpuBudgetLedger | Path,
         *,
         monotonic: Callable[[], float] = time.monotonic,
+        reservation_seconds: float = FROZEN_SESSION_GPU_SECONDS,
     ) -> None:
         self.ledger = (
             ledger
@@ -319,16 +496,25 @@ class PersistentGpuBudgetMeter(AbstractContextManager["PersistentGpuBudgetMeter"
             else PersistentGpuBudgetLedger(ledger)
         )
         self._monotonic = monotonic
+        self._reservation_seconds = _validate_gpu_seconds(
+            reservation_seconds,
+            label="meter reservation seconds",
+            positive=True,
+        )
+        self._remaining_reservation: float | None = None
         self._last_checkpoint: float | None = None
         self._closed_total: float | None = None
+        self._reservation_exhausted = False
 
     def start(self) -> PersistentGpuBudgetMeter:
         if self._closed_total is not None:
             raise RuntimeError("GPU-budget meter is already closed")
         if self._last_checkpoint is not None:
             raise RuntimeError("GPU-budget meter is already started")
-        self.ledger.ensure_can_start()
-        self._last_checkpoint = _monotonic_value(self._monotonic())
+        started = _monotonic_value(self._monotonic())
+        self.ledger.reserve_seconds(self._reservation_seconds)
+        self._remaining_reservation = self._reservation_seconds
+        self._last_checkpoint = started
         return self
 
     def checkpoint(self) -> float:
@@ -336,11 +522,24 @@ class PersistentGpuBudgetMeter(AbstractContextManager["PersistentGpuBudgetMeter"
             raise RuntimeError("GPU-budget meter is closed")
         if self._last_checkpoint is None:
             raise RuntimeError("GPU-budget meter has not been started")
+        if self._reservation_exhausted:
+            raise RuntimeError("GPU-budget meter reservation is exhausted")
+        if self._remaining_reservation is None:
+            raise RuntimeError("GPU-budget meter has no active reservation")
         now = _monotonic_value(self._monotonic())
         if now < self._last_checkpoint:
             raise RuntimeError("monotonic clock moved backwards while metering GPU time")
         elapsed = now - self._last_checkpoint
-        total = self.ledger.add_completed_seconds(elapsed)
+        if elapsed > self._remaining_reservation:
+            remaining = self._remaining_reservation
+            if remaining > 0:
+                self.ledger.charge_reserved_seconds(remaining)
+            self._remaining_reservation = 0.0
+            self._last_checkpoint = now
+            self._reservation_exhausted = True
+            raise RuntimeError("elapsed GPU time exceeded this meter's reservation")
+        total = self.ledger.charge_reserved_seconds(elapsed)
+        self._remaining_reservation -= elapsed
         self._last_checkpoint = now
         return total
 
@@ -348,6 +547,11 @@ class PersistentGpuBudgetMeter(AbstractContextManager["PersistentGpuBudgetMeter"
         if self._closed_total is not None:
             return self._closed_total
         total = self.checkpoint()
+        if self._remaining_reservation is None:
+            raise RuntimeError("GPU-budget meter has no active reservation")
+        if self._remaining_reservation > 0:
+            self.ledger.release_reserved_seconds(self._remaining_reservation)
+            self._remaining_reservation = 0.0
         self._closed_total = total
         return total
 
@@ -425,29 +629,6 @@ def gpu_is_idle(reading: GpuReading, policy: GpuLeasePolicy = FROZEN_GPU_POLICY)
         and reading.mps_mode.lower() in known
         and reading.mig_mode.lower() in known
     )
-
-
-def _stale_lock_owner(path: Path) -> bool:
-    try:
-        pid = int(path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
-        return False
-    if pid <= 0:
-        return False
-    try:
-        psutil: Any = importlib.import_module("psutil")
-    except ImportError:
-        if os.name != "posix":
-            return False
-    else:
-        return not bool(psutil.pid_exists(pid))
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except (OSError, OverflowError):
-        return False
-    return False
 
 
 def host_is_ready(capacity: HostCapacity, estimated_new_gib: float) -> bool:
@@ -676,6 +857,13 @@ def acquire_shared_gpu_leases(
     )
     acquired: list[tuple[SharedAdmission, ExclusiveFileLock]] = []
     try:
+        last_observed_at = max(admission.admitted_at for admission in admissions)
+        queue_acquired_at = _shared_launch_clock(
+            monotonic,
+            previous=last_observed_at,
+            final_deadline=final_deadline,
+            phase="host queue-lock acquisition",
+        )
         for admission in admissions:
             gpu_lock = ExclusiveFileLock(lock_root / f"gpu-{admission.gpu_index}.lock")
             try:
@@ -689,6 +877,12 @@ def acquire_shared_gpu_leases(
             raise ExternalGpuJob("a shared GPU lease was lost before launch")
 
         current_readings = tuple(snapshot())
+        _shared_launch_clock(
+            monotonic,
+            previous=queue_acquired_at,
+            final_deadline=final_deadline,
+            phase="final GPU snapshot",
+        )
         current_by_index: dict[int, SharedGpuReading] = {}
         for reading in current_readings:
             current = _as_shared_gpu_reading(reading, lease_held=False)
@@ -762,15 +956,50 @@ def _acquire_lock_until(
     sleep: Callable[[float], None],
     final_deadline: float,
 ) -> None:
+    previous_clock = _monotonic_value(monotonic())
+    if previous_clock > final_deadline:
+        raise RuntimeError("host GPU queue-lock deadline has passed")
     while True:
         try:
             lock.acquire()
             return
         except RuntimeError as exc:
             now = _monotonic_value(monotonic())
+            if now < previous_clock:
+                raise RuntimeError(
+                    "monotonic clock moved backwards while waiting for the host GPU queue lock"
+                ) from exc
             if now >= final_deadline:
                 raise RuntimeError("timed out waiting for the host GPU queue lock") from exc
             sleep(min(0.01, final_deadline - now))
+            advanced = _monotonic_value(monotonic())
+            if advanced < now:
+                raise RuntimeError(
+                    "monotonic clock moved backwards while waiting for the host GPU queue lock"
+                ) from exc
+            if advanced == now:
+                raise RuntimeError(
+                    "sleep did not advance the monotonic clock while waiting for "
+                    "the host GPU queue lock"
+                ) from exc
+            if advanced > final_deadline:
+                raise RuntimeError("timed out waiting for the host GPU queue lock") from exc
+            previous_clock = advanced
+
+
+def _shared_launch_clock(
+    monotonic: Callable[[], float],
+    *,
+    previous: float,
+    final_deadline: float,
+    phase: str,
+) -> float:
+    observed = _monotonic_value(monotonic())
+    if observed < previous:
+        raise RuntimeError(f"monotonic clock moved backwards after {phase}")
+    if observed > final_deadline:
+        raise RuntimeError(f"shared GPU launch deadline passed during {phase}")
+    return observed
 
 
 def _shared_launch_recheck_reason(
@@ -842,34 +1071,24 @@ def apply_torch_process_memory_cap(
     cap_mib: int | float,
     device: int = 0,
 ) -> float:
-    """Apply the cap to a selected visible Torch device before model loading.
-
-    When the installed public Torch API has a getter, readback is verified here.
-    Older public APIs acknowledge only the setter; Task 4's synchronized peak-
-    memory profile then provides the full operational verification.
-    """
+    """Apply and publicly read back the cap before loading a model."""
 
     if isinstance(device, bool) or not isinstance(device, int) or device < 0:
         raise ValueError("visible CUDA device must be a non-negative integer")
-    fraction = _process_memory_fraction(total_memory_mib, cap_mib)
     try:
         torch: Any = importlib.import_module("torch")
         setter = torch.cuda.set_per_process_memory_fraction
     except (AttributeError, ImportError) as exc:
         raise RuntimeError("the public Torch process memory-cap setter is unavailable") from exc
     getter = getattr(torch.cuda, "get_per_process_memory_fraction", None)
-    if callable(getter):
-        return apply_process_memory_cap(
-            total_memory_mib=total_memory_mib,
-            cap_mib=cap_mib,
-            setter=lambda requested: setter(requested, device=device),
-            reader=lambda: getter(device=device),
-        )
-    try:
-        setter(fraction, device=device)
-    except Exception as exc:
-        raise RuntimeError("the public Torch process memory-cap setter failed") from exc
-    return fraction
+    if not callable(getter):
+        raise RuntimeError("the public Torch process memory-cap getter is unavailable")
+    return apply_process_memory_cap(
+        total_memory_mib=total_memory_mib,
+        cap_mib=cap_mib,
+        setter=lambda requested: setter(requested, device=device),
+        reader=lambda: getter(device=device),
+    )
 
 
 def _process_memory_fraction(
