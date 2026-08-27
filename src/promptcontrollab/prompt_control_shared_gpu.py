@@ -162,6 +162,7 @@ class SharedAdmission:
 @dataclass(slots=True)
 class _AdmissionWindow:
     started_at: float
+    last_seen_at: float
     baseline_external_memory_mib: int
     baseline_external_process_handles: frozenset[str]
     utilization_samples: list[int]
@@ -302,8 +303,8 @@ class SharedAdmissionTracker:
 
             window = self._windows.get(reading.index)
             if window is None or (
-                reading.external_process_handles
-                != window.baseline_external_process_handles
+                float(now) - window.last_seen_at > self.policy.poll_seconds
+                or reading.external_process_handles != window.baseline_external_process_handles
                 or reading.external_memory_mib - window.baseline_external_memory_mib
                 > self.policy.maximum_external_growth_mib
             ):
@@ -312,6 +313,7 @@ class SharedAdmissionTracker:
                     continue
             else:
                 window.utilization_samples.append(combined_utilization)
+                window.last_seen_at = float(now)
 
             utilization_median = float(median(window.utilization_samples))
             utilization_peak = max(window.utilization_samples)
@@ -364,6 +366,7 @@ class SharedAdmissionTracker:
             return None
         window = _AdmissionWindow(
             started_at=now,
+            last_seen_at=now,
             baseline_external_memory_mib=reading.external_memory_mib,
             baseline_external_process_handles=reading.external_process_handles,
             utilization_samples=[combined_utilization],

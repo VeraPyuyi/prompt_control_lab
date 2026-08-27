@@ -275,6 +275,37 @@ def test_stable_cotenant_is_admitted_at_exact_window_boundary() -> None:
     assert admission.utilization_peak_percent == 70
 
 
+def test_default_window_does_not_infer_continuity_across_a_600_second_gap() -> None:
+    from promptcontrollab.prompt_control_shared_gpu import SharedAdmissionTracker
+
+    tracker = SharedAdmissionTracker()
+
+    assert tracker.observe([_reading()], now=0.0) == ()
+    assert tracker.observe([_reading()], now=600.0) == ()
+    for now in range(660, 1200, 60):
+        assert tracker.observe([_reading()], now=float(now)) == ()
+    assert [item.gpu_index for item in tracker.observe([_reading()], now=1200.0)] == [0]
+
+
+def test_poll_gap_resets_only_when_it_is_greater_than_poll_seconds() -> None:
+    from promptcontrollab.prompt_control_shared_gpu import (
+        SharedAdmissionTracker,
+        SharedGpuPolicy,
+    )
+
+    policy = SharedGpuPolicy(admission_window_seconds=10, poll_seconds=5)
+    continuous = SharedAdmissionTracker(policy)
+    assert continuous.observe([_reading()], now=0.0) == ()
+    assert continuous.observe([_reading()], now=5.0) == ()
+    assert [item.gpu_index for item in continuous.observe([_reading()], now=10.0)] == [0]
+
+    gapped = SharedAdmissionTracker(policy)
+    assert gapped.observe([_reading()], now=0.0) == ()
+    assert gapped.observe([_reading()], now=6.0) == ()
+    assert gapped.observe([_reading()], now=11.0) == ()
+    assert [item.gpu_index for item in gapped.observe([_reading()], now=16.0)] == [0]
+
+
 def test_insufficient_free_memory_resets_the_window() -> None:
     from promptcontrollab.prompt_control_shared_gpu import (
         SharedAdmissionTracker,
@@ -292,7 +323,7 @@ def test_insufficient_free_memory_resets_the_window() -> None:
         == ()
     )
     assert tracker.observe([_reading()], now=10.0) == ()
-    assert tracker.observe([_reading()], now=19.0) == ()
+    assert tracker.observe([_reading()], now=15.0) == ()
     assert [item.gpu_index for item in tracker.observe([_reading()], now=20.0)] == [0]
 
 
@@ -309,7 +340,7 @@ def test_external_memory_growth_restarts_with_a_new_baseline() -> None:
 
     assert tracker.observe([_reading()], now=0.0) == ()
     assert tracker.observe([_reading(external_memory_mib=grown_memory)], now=5.0) == ()
-    assert tracker.observe([_reading(external_memory_mib=grown_memory)], now=14.0) == ()
+    assert tracker.observe([_reading(external_memory_mib=grown_memory)], now=10.0) == ()
     admissions = tracker.observe([_reading(external_memory_mib=grown_memory)], now=15.0)
 
     assert admissions[0].baseline_external_memory_mib == grown_memory
@@ -328,7 +359,7 @@ def test_external_handle_change_restarts_with_the_new_stable_set() -> None:
 
     assert tracker.observe([_reading()], now=0.0) == ()
     assert tracker.observe([_reading(external_process_handles=changed)], now=5.0) == ()
-    assert tracker.observe([_reading(external_process_handles=changed)], now=14.0) == ()
+    assert tracker.observe([_reading(external_process_handles=changed)], now=10.0) == ()
     admissions = tracker.observe(
         [_reading(external_process_handles=changed)],
         now=15.0,
@@ -411,6 +442,7 @@ def test_competing_pcl_lease_resets_the_window() -> None:
     assert tracker.observe([_reading()], now=0.0) == ()
     assert tracker.observe([_reading(pcl_lease_held=True)], now=5.0) == ()
     assert tracker.observe([_reading()], now=10.0) == ()
+    assert tracker.observe([_reading()], now=15.0) == ()
     assert [item.gpu_index for item in tracker.observe([_reading()], now=20.0)] == [0]
 
 
@@ -427,7 +459,7 @@ def test_gpu_disappearance_resets_the_window() -> None:
     assert tracker.observe([_reading()], now=0.0) == ()
     assert tracker.observe([], now=5.0) == ()
     assert tracker.observe([_reading()], now=10.0) == ()
-    assert tracker.observe([_reading()], now=19.0) == ()
+    assert tracker.observe([_reading()], now=15.0) == ()
     assert [item.gpu_index for item in tracker.observe([_reading()], now=20.0)] == [0]
 
 
@@ -448,6 +480,7 @@ def test_gpu_zero_is_rejected_only_by_capacity_then_admitted_when_capable() -> N
         == ()
     )
     assert tracker.observe([_reading(index=0)], now=10.0) == ()
+    assert tracker.observe([_reading(index=0)], now=15.0) == ()
     assert [item.gpu_index for item in tracker.observe([_reading(index=0)], now=20.0)] == [
         0
     ]
