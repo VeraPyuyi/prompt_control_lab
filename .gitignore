@@ -12,6 +12,7 @@ node_modules/
 /plugins/deepseek-harness/lib/
 runs/
 demo/
+artifacts/internal/
 !docs/demo/
 !docs/demo/**
 !docs/assets/demo/

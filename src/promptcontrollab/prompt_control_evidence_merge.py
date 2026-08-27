@@ -105,18 +105,40 @@ def _merge_locked(
         _validate_protocol(store.protocol_path, protocol, model_id=model_id)
         sources.append((f"worker:{model_id}", shard, model_id, store))
 
-    source_statuses = [store.read_pilot_status() for _, _, _, store in sources]
-    worker_statuses = [
-        store.read_pilot_status()
+    source_status_entries = [
+        (assigned_model, store.read_pilot_status())
         for _, _, assigned_model, store in sources
+    ]
+    source_statuses = [status for _, status in source_status_entries]
+    worker_statuses = [
+        status
+        for assigned_model, status in source_status_entries
         if assigned_model is not None
     ]
+    terminal_worker_models = frozenset(
+        assigned_model
+        for assigned_model, status in source_status_entries
+        if assigned_model is not None
+        and status.get("lifecycle_status") == RunLifecycleStatus.COMPLETE.value
+    )
     _validate_source_statuses(source_statuses)
     tensor_maps, tensors = _collect_tensors(sources, declared_models)
     records = _merge_records(sources, declared_models, tensor_maps)
-    states, run_sources = _merge_run_states(sources, declared_models)
+    states, run_sources = _merge_run_states(
+        sources,
+        declared_models,
+        terminal_worker_models=terminal_worker_models,
+    )
     scientific_status = _aggregate_scientific_status(source_statuses)
-    lifecycle_status = _aggregate_lifecycle(states)
+    all_workers_terminal = bool(worker_statuses) and all(
+        status.get("lifecycle_status") == RunLifecycleStatus.COMPLETE.value
+        for status in worker_statuses
+    )
+    lifecycle_status = (
+        RunLifecycleStatus.COMPLETE.value
+        if all_workers_terminal
+        else _aggregate_lifecycle(states)
+    )
     status_counts = Counter(str(status["scientific_status"]) for status in worker_statuses)
     summary: JsonDict = {
         "record_count": len(records),
@@ -590,6 +612,8 @@ def _normalize_tensor_reference(value: str) -> str:
 def _merge_run_states(
     sources: Sequence[tuple[str, Path, str | None, PromptControlEvidenceStore]],
     declared_models: frozenset[str],
+    *,
+    terminal_worker_models: frozenset[str],
 ) -> tuple[list[RunState], dict[str, Path]]:
     states: dict[tuple[str, str, int], RunState] = {}
     run_sources: dict[str, Path] = {}
@@ -600,6 +624,15 @@ def _merge_run_states(
                 raise ValueError("run state model is not declared by the protocol")
             if assigned_model is not None and state.model_id != assigned_model:
                 raise ValueError("Worker evidence run does not match the assigned model")
+            if (
+                assigned_model is None
+                and state.model_id in terminal_worker_models
+                and state.lifecycle_status is not RunLifecycleStatus.COMPLETE
+            ):
+                # The canonical tree may contain the initial queue blueprint. Once a
+                # model-scoped worker is terminal, its shard is authoritative for all
+                # unfinished runs while completed historical artifacts remain valid.
+                continue
             identity = (state.model_id, state.task_id, state.seed)
             if assigned_model is not None:
                 previous_source = worker_sources.get(identity)

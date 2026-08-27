@@ -228,6 +228,45 @@ def test_merge_accepts_the_internal_runtime_budget_lock_in_canonical_input(
     merge_worker_shards(canonical, worker_root, mapping, protocol)
 
     assert not (canonical / ".runtime_budget.json.lock").exists()
+
+
+def test_terminal_worker_gates_supersede_canonical_queued_runs(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_evidence_merge import merge_worker_shards
+
+    protocol = _protocol()
+    canonical = tmp_path / "canonical"
+    canonical_store = _make_store(
+        canonical,
+        protocol=protocol,
+        model_id=None,
+    )
+    for model_id in (GRANITE, MINISTRAL, QWEN):
+        canonical_store.queue_run(model_id, "ECQA", 1101)
+
+    worker_root = tmp_path / "workers"
+    mapping: dict[str, Path] = {}
+    for slug, model_id in (
+        ("granite", GRANITE),
+        ("ministral", MINISTRAL),
+        ("qwen35", QWEN),
+    ):
+        shard = worker_root / slug
+        worker = _make_store(shard, protocol=protocol, model_id=model_id)
+        worker.set_scientific_status("INVALID", reason="terminal P0 gate")
+        worker.complete_terminal_gate_without_runs()
+        mapping[model_id] = shard
+
+    summary = merge_worker_shards(canonical, worker_root, mapping, protocol)
+    status = json.loads(
+        (canonical / "pilot_status.json").read_text(encoding="utf-8")
+    )
+
+    assert summary["lifecycle_status"] == "COMPLETE"
+    assert summary["run_count"] == 0
+    assert status["lifecycle_status"] == "COMPLETE"
+    assert status["runs"] == []
     assert not {
         "theory_certificate.json",
         "effect_decomposition.json",
