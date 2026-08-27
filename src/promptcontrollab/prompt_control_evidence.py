@@ -333,6 +333,17 @@ class PromptControlEvidenceStore:
         payload["scientific_reason"] = reason.strip()
         _atomic_write_json(self.status_path, payload)
 
+    def complete_terminal_gate_without_runs(self) -> None:
+        """Complete a Pilot stopped by a terminal pre-training scientific gate."""
+
+        payload = self.read_pilot_status()
+        if payload["runs"]:
+            raise ValueError("terminal gate completion requires an empty run set")
+        if payload.get("scientific_status") != DiagnosticStatus.INVALID.value:
+            raise ValueError("terminal gate completion requires scientific status INVALID")
+        payload["lifecycle_status"] = RunLifecycleStatus.COMPLETE.value
+        _atomic_write_json(self.status_path, payload)
+
     def read_pilot_status(self) -> JsonDict:
         payload = _read_json_object(self.status_path)
         if payload.get("schema") != _STATUS_SCHEMA or not isinstance(payload.get("runs"), list):

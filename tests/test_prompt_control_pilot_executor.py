@@ -1518,6 +1518,61 @@ def test_training_status_exposes_structurally_underpowered_pair_gate(tmp_path: P
     assert "pair_dependent_analysis_enabled" in records
 
 
+def test_failed_p0_gate_is_terminal_without_creating_training_runs(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_pilot_executor import (
+        PilotExecutionDependencies,
+        execute_pilot,
+    )
+
+    model_id = "ibm-granite/granite-4.1-8b"
+    spec = type(
+        "Spec",
+        (),
+        {
+            "execution_mode": "pilot_training",
+            "experiment_id": "failed-p0-pilot",
+            "evidence_dir": tmp_path / "evidence",
+            "protocol_groups": {
+                "models": {"ids": model_id},
+                "tasks": {"pilot": "ECQA, MATH-500"},
+                "training": {"seeds": "1101, 1102, 1103, 1104"},
+            },
+            "protocol_dict": lambda self: {"experiment_id": "failed-p0-pilot"},
+        },
+    )()
+    adapter = _FakeAdapter(model_id)
+
+    def failed_direction_controls(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        return type(
+            "Controls",
+            (),
+            {
+                "identity_max_error": 0.0,
+                "noop_max_error": 0.0,
+                "positive_readout_delta": 0.0,
+                "negative_readout_delta": -0.1,
+            },
+        )()
+
+    adapter.check_intervention_controls = failed_direction_controls  # type: ignore[method-assign]
+    result = execute_pilot(
+        spec,
+        dependencies=PilotExecutionDependencies(
+            prepare_model=lambda selected_model_id: None,
+            acquire_adapter=lambda selected_model_id: adapter,
+            load_manifest=lambda task: _manifest(),
+        ),
+    )
+
+    status = json.loads((tmp_path / "evidence" / "pilot_status.json").read_text())
+    assert result.lifecycle_status == "COMPLETE"
+    assert status["lifecycle_status"] == "COMPLETE"
+    assert status["scientific_status"] == "INVALID"
+    assert status["runs"] == []
+    assert "direction-control" in status["scientific_reason"]
+
+
 def test_runner_dispatches_pilot_mode_before_fixed_export(
     tmp_path: Path, monkeypatch: object
 ) -> None:

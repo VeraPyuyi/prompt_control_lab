@@ -18,8 +18,8 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -2132,7 +2132,10 @@ def _execute_pilot_unlocked(
 
     status = "INVALID" if invalid else "INCONCLUSIVE"
     if invalid:
-        reason = "At least one Pilot bundle failed a non-finite or intervention identity gate."
+        reason = (
+            "At least one Pilot bundle failed a non-finite, state, gradient, "
+            "identity/no-op, or direction-control gate."
+        )
     elif structurally_underpowered:
         reason = (
             "structurally_underpowered_equivalence_gate: the frozen 40-item paired TOST "
@@ -2145,6 +2148,8 @@ def _execute_pilot_unlocked(
             "Pilot compatibility evidence is non-production and cannot validate the paper claim."
         )
     store.set_scientific_status(status, reason=reason)
+    if invalid and not store.run_states():
+        store.complete_terminal_gate_without_runs()
     states = tuple(store.recover())
     return PilotExecutionResult(
         lifecycle_status=str(store.read_pilot_status()["lifecycle_status"]),
