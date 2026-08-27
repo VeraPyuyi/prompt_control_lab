@@ -16,7 +16,9 @@ import os
 import platform
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
@@ -229,11 +231,7 @@ class PilotWorkerContext:
 def resolve_pilot_worker_context(spec: PilotSpec) -> PilotWorkerContext | None:
     """Read the closed internal worker environment without creating paths."""
 
-    present = {
-        name: os.environ[name]
-        for name in _WORKER_ENVIRONMENT_NAMES
-        if name in os.environ
-    }
+    present = {name: os.environ[name] for name in _WORKER_ENVIRONMENT_NAMES if name in os.environ}
     if not present:
         return None
     if set(present) != set(_WORKER_ENVIRONMENT_NAMES):
@@ -245,9 +243,7 @@ def resolve_pilot_worker_context(spec: PilotSpec) -> PilotWorkerContext | None:
     declared_model_ids = _csv(spec.protocol_groups["models"].get("ids"))
     model_id = present["PCL_PILOT_MODEL_ID"].strip()
     if not model_id or model_id not in declared_model_ids:
-        raise ValueError(
-            "PCL_PILOT_MODEL_ID must name exactly one model declared by the v2 spec"
-        )
+        raise ValueError("PCL_PILOT_MODEL_ID must name exactly one model declared by the v2 spec")
 
     canonical_root = spec.evidence_dir.resolve(strict=False)
     worker_root = Path(f"{canonical_root}.workers")
@@ -327,9 +323,7 @@ class _DefaultPilotRuntime:
             if self._worker_context is not None
             else spec.evidence_dir / "runtime_budget.json"
         )
-        self._budget_ledger = PersistentGpuBudgetLedger(
-            budget_path
-        )
+        self._budget_ledger = PersistentGpuBudgetLedger(budget_path)
 
     def prepare_model(self, model_id: str) -> None:
         if model_id in self._prepared:
@@ -396,8 +390,7 @@ class _DefaultPilotRuntime:
         self._gpu_seconds = self._budget_ledger.ensure_can_start()
         scheduler = detect_scheduler()
         allocation_present = any(
-            os.environ.get(name)
-            for name in ("SLURM_JOB_ID", "PBS_JOBID", "LSB_JOBID")
+            os.environ.get(name) for name in ("SLURM_JOB_ID", "PBS_JOBID", "LSB_JOBID")
         )
         if scheduler is not None and not allocation_present:
             raise RuntimeError(
@@ -858,8 +851,7 @@ def train_soft_prompt(
         second_moment = np.asarray(state["second_moment"], dtype=np.float32)
         completed = int(state["updates_completed"])
         selection_losses = {
-            int(key): float(value)
-            for key, value in state["selection_losses"].items()
+            int(key): float(value) for key, value in state["selection_losses"].items()
         }
         prompt_checkpoints = {
             int(key): np.asarray(value, dtype=np.float32)
@@ -872,53 +864,76 @@ def train_soft_prompt(
         selection_losses[0] = _mean_loss(adapter, selection, prompt_array, readout)
         prompt_checkpoints[0] = prompt_array.copy()
 
-    for update in range(completed + 1, recipe.updates + 1):
-        gradients: list[Any] = []
-        start = ((update - 1) * recipe.effective_batch_size) % len(optimization)
-        for offset in range(recipe.effective_batch_size):
-            pre_batch_boundary()
-            item = optimization[(start + offset) % len(optimization)]
-            batch = adapter.encode_supervised(str(item.prompt), str(item.gold))
-            result = adapter.forward_soft_prompt(
-                batch,
-                _from_numpy_like(prompt_array, adapter),
-                readout=readout,
-                compute_prompt_gradient=True,
-            )
-            gradient = _to_numpy(result.prompt_gradient, dtype="float32")
-            if gradient.shape != prompt_array.shape or not np.isfinite(gradient).all():
+    parallelism = _training_microbatch_parallelism()
+    executor = ThreadPoolExecutor(max_workers=parallelism) if parallelism > 1 else None
+    try:
+        for update in range(completed + 1, recipe.updates + 1):
+            gradients: list[Any] = []
+            start = ((update - 1) * recipe.effective_batch_size) % len(optimization)
+            batches: list[Any] = []
+            for offset in range(recipe.effective_batch_size):
+                pre_batch_boundary()
+                item = optimization[(start + offset) % len(optimization)]
+                batches.append(adapter.encode_supervised(str(item.prompt), str(item.gold)))
+            if executor is None:
+                gradients = [
+                    _training_prompt_gradient(adapter, batch, prompt_array, readout)
+                    for batch in batches
+                ]
+            else:
+                for start_index in range(0, len(batches), parallelism):
+                    futures = [
+                        executor.submit(
+                            _training_prompt_gradient,
+                            adapter,
+                            batch,
+                            prompt_array,
+                            readout,
+                        )
+                        for batch in batches[start_index : start_index + parallelism]
+                    ]
+                    gradients.extend(future.result() for future in futures)
+                    pre_batch_boundary()
+            if any(
+                gradient.shape != prompt_array.shape or not np.isfinite(gradient).all()
+                for gradient in gradients
+            ):
                 raise ValueError("soft-prompt training gradient is non-finite or has wrong shape")
-            gradients.append(gradient)
-        # forward_soft_prompt differentiates log likelihood, so AdamW minimizes its negative.
-        gradient = -np.mean(np.stack(gradients), axis=0)
-        norm = float(np.linalg.norm(gradient))
-        if norm > recipe.gradient_clip_norm:
-            gradient *= recipe.gradient_clip_norm / norm
-        first_moment = recipe.adam_beta1 * first_moment + (1 - recipe.adam_beta1) * gradient
-        second_moment = recipe.adam_beta2 * second_moment + (1 - recipe.adam_beta2) * gradient**2
-        first_hat = first_moment / (1 - recipe.adam_beta1**update)
-        second_hat = second_moment / (1 - recipe.adam_beta2**update)
-        prompt_array = prompt_array * (1 - recipe.learning_rate * recipe.weight_decay)
-        prompt_array -= recipe.learning_rate * first_hat / (
-            np.sqrt(second_hat) + recipe.adam_epsilon
-        )
-        prompt_array = prompt_array.astype(np.float32, copy=False)
-        completed = update
-        if update in recipe.checkpoint_steps:
-            selection_losses[update] = _mean_loss(adapter, selection, prompt_array, readout)
-            prompt_checkpoints[update] = prompt_array.copy()
-        if resume_path is not None:
-            _write_checkpoint(
-                resume_path,
-                seed=seed,
-                recipe=recipe,
-                prompt=prompt_array,
-                first_moment=first_moment,
-                second_moment=second_moment,
-                updates_completed=completed,
-                selection_losses=selection_losses,
-                prompt_checkpoints=prompt_checkpoints,
+            # forward_soft_prompt differentiates log likelihood, so AdamW minimizes its negative.
+            gradient = -np.mean(np.stack(gradients), axis=0)
+            norm = float(np.linalg.norm(gradient))
+            if norm > recipe.gradient_clip_norm:
+                gradient *= recipe.gradient_clip_norm / norm
+            first_moment = recipe.adam_beta1 * first_moment + (1 - recipe.adam_beta1) * gradient
+            second_moment = (
+                recipe.adam_beta2 * second_moment + (1 - recipe.adam_beta2) * gradient**2
             )
+            first_hat = first_moment / (1 - recipe.adam_beta1**update)
+            second_hat = second_moment / (1 - recipe.adam_beta2**update)
+            prompt_array = prompt_array * (1 - recipe.learning_rate * recipe.weight_decay)
+            prompt_array -= (
+                recipe.learning_rate * first_hat / (np.sqrt(second_hat) + recipe.adam_epsilon)
+            )
+            prompt_array = prompt_array.astype(np.float32, copy=False)
+            completed = update
+            if update in recipe.checkpoint_steps:
+                selection_losses[update] = _mean_loss(adapter, selection, prompt_array, readout)
+                prompt_checkpoints[update] = prompt_array.copy()
+            if resume_path is not None:
+                _write_checkpoint(
+                    resume_path,
+                    seed=seed,
+                    recipe=recipe,
+                    prompt=prompt_array,
+                    first_moment=first_moment,
+                    second_moment=second_moment,
+                    updates_completed=completed,
+                    selection_losses=selection_losses,
+                    prompt_checkpoints=prompt_checkpoints,
+                )
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
 
     best_step = select_best_checkpoint(selection_losses)
     best_prompt = prompt_checkpoints[best_step]
@@ -932,6 +947,56 @@ def train_soft_prompt(
         item_losses=item_losses,
         token_counts=token_counts,
     )
+
+
+_TRAINING_STREAM_LOCAL = threading.local()
+
+
+def _training_microbatch_parallelism() -> int:
+    raw = os.environ.get("PCL_PILOT_MICROBATCH_PARALLELISM", "1")
+    if raw not in {"1", "2"}:
+        raise ValueError("PCL_PILOT_MICROBATCH_PARALLELISM must be 1 or 2")
+    return int(raw)
+
+
+def _training_prompt_gradient(
+    adapter: PilotAdapter,
+    batch: Any,
+    prompt_array: Any,
+    readout: ReadoutSpec,
+) -> Any:
+    torch = sys.modules.get("torch")
+    embedding = getattr(adapter, "input_embeddings", None)
+    weight = getattr(embedding, "weight", None)
+    use_cuda_stream = bool(
+        torch is not None and weight is not None and bool(getattr(weight, "is_cuda", False))
+    )
+    if use_cuda_stream:
+        streams = getattr(_TRAINING_STREAM_LOCAL, "streams", None)
+        if streams is None:
+            streams = {}
+            _TRAINING_STREAM_LOCAL.streams = streams
+        device_key = str(weight.device)
+        stream = streams.get(device_key)
+        if stream is None:
+            stream = torch.cuda.Stream(device=weight.device)
+            streams[device_key] = stream
+        with torch.cuda.stream(stream):
+            result = adapter.forward_soft_prompt(
+                batch,
+                _from_numpy_like(prompt_array, adapter),
+                readout=readout,
+                compute_prompt_gradient=True,
+            )
+        stream.synchronize()
+    else:
+        result = adapter.forward_soft_prompt(
+            batch,
+            _from_numpy_like(prompt_array, adapter),
+            readout=readout,
+            compute_prompt_gradient=True,
+        )
+    return _to_numpy(result.prompt_gradient, dtype="float32")
 
 
 def build_item_readout(adapter: PilotAdapter, item: Any, *, task: str) -> ReadoutSpec:
@@ -1002,8 +1067,10 @@ def run_p0(adapter: PilotAdapter, manifest: Any, *, task: str, seed: int = 1101)
             np.isfinite(gradient).all() and float(np.linalg.norm(gradient)) > 0
         )
         states = tuple(result.states.values())
-        complete_states = complete_states and len(states) == expected_states and all(
-            np.isfinite(_to_numpy(state)).all() for state in states
+        complete_states = (
+            complete_states
+            and len(states) == expected_states
+            and all(np.isfinite(_to_numpy(state)).all() for state in states)
         )
         layer_index = 0
         state_group = str(adapter.state_groups[layer_index])
@@ -1020,10 +1087,14 @@ def run_p0(adapter: PilotAdapter, manifest: Any, *, task: str, seed: int = 1101)
         negative_delta = float(controls.negative_readout_delta)
         identity = identity and math.isfinite(identity_error) and identity_error <= 1e-5
         noop = noop and math.isfinite(noop_error) and noop_error <= 1e-5
-        directions = directions and all(
-            math.isfinite(value) and abs(value) > 0
-            for value in (positive_delta, negative_delta)
-        ) and positive_delta * negative_delta < 0
+        directions = (
+            directions
+            and all(
+                math.isfinite(value) and abs(value) > 0
+                for value in (positive_delta, negative_delta)
+            )
+            and positive_delta * negative_delta < 0
+        )
         control_rows.append(
             {
                 "item_id": str(item.item_id),
@@ -1122,12 +1193,7 @@ def run_p0(adapter: PilotAdapter, manifest: Any, *, task: str, seed: int = 1101)
             "controls": control_rows,
         }
     valid = (
-        finite_logits
-        and complete_states
-        and finite_gradient
-        and identity
-        and noop
-        and directions
+        finite_logits and complete_states and finite_gradient and identity and noop and directions
     )
     return P0Result(
         valid=valid,
@@ -1336,9 +1402,7 @@ def _fit_train_half_predictor(
                 row for index, row in enumerate(training_rows) if fold_ids[index] != fold
             )
             inner_train_targets = tuple(
-                target
-                for index, target in enumerate(training_targets)
-                if fold_ids[index] != fold
+                target for index, target in enumerate(training_targets) if fold_ids[index] != fold
             )
             inner_validation_rows = tuple(
                 row for index, row in enumerate(training_rows) if fold_ids[index] == fold
@@ -1452,9 +1516,7 @@ def run_cf_ped_analysis(
         random_projectors.append(projector)
         residuals = calibration_matrix - _safe_matmul(calibration_matrix, projector)
         random_tail_energies.append(float(np.mean(np.sum(residuals**2, axis=1))))
-    random_ridge_rows: list[list[dict[str, float]]] = [
-        [] for _ in range(RANDOM_BASELINE_COUNT)
-    ]
+    random_ridge_rows: list[list[dict[str, float]]] = [[] for _ in range(RANDOM_BASELINE_COUNT)]
     for index in range(evaluation_count):
         direction = _gaussian_direction(rng, prompt.shape, perturbation_norm)
         item = evaluation_items[index % len(evaluation_items)]
@@ -1539,12 +1601,8 @@ def run_cf_ped_analysis(
             random_outside_delta = state_delta - random_within_delta
             random_ridge_rows[baseline_index].append(
                 {
-                    "within_first_order": float(
-                        _safe_matmul(mean_gradient, random_within_delta)
-                    ),
-                    "outside_first_order": float(
-                        _safe_matmul(mean_gradient, random_outside_delta)
-                    ),
+                    "within_first_order": float(_safe_matmul(mean_gradient, random_within_delta)),
+                    "outside_first_order": float(_safe_matmul(mean_gradient, random_outside_delta)),
                     "state_norm_start": row["state_norm_start"],
                     "state_norm_end": row["state_norm_end"],
                     "prompt_norm": row["prompt_norm"],
@@ -1804,9 +1862,7 @@ def execute_pilot(
     if spec.evidence_dir is None:
         raise ValueError("Pilot execution requires evidence_dir")
     worker_context = resolve_pilot_worker_context(spec)
-    evidence_dir = (
-        worker_context.evidence_dir if worker_context is not None else spec.evidence_dir
-    )
+    evidence_dir = worker_context.evidence_dir if worker_context is not None else spec.evidence_dir
     lock_path = evidence_dir.parent / f".{evidence_dir.name}.writer.lock"
     with ExclusiveFileLock(lock_path):
         return _execute_pilot_unlocked(
@@ -1852,9 +1908,7 @@ def _execute_pilot_unlocked(
     )
     store = PromptControlEvidenceStore(
         evidence_dir,
-        assigned_model_id=(
-            worker_context.model_id if worker_context is not None else None
-        ),
+        assigned_model_id=(worker_context.model_id if worker_context is not None else None),
     )
     store.initialize(protocol)
     store.recover()
@@ -1881,9 +1935,7 @@ def _execute_pilot_unlocked(
                     "RUNTIME_METADATA",
                     payload=build_runtime_metadata(spec, adapter, model_id),
                     execution_attempt=(
-                        worker_context.execution_attempt
-                        if worker_context is not None
-                        else None
+                        worker_context.execution_attempt if worker_context is not None else None
                     ),
                 )
                 if not _capabilities_complete(adapter):
@@ -1893,9 +1945,7 @@ def _execute_pilot_unlocked(
                         "capability",
                         "CAPABILITY_MISSING",
                         execution_attempt=(
-                            worker_context.execution_attempt
-                            if worker_context is not None
-                            else None
+                            worker_context.execution_attempt if worker_context is not None else None
                         ),
                     )
                     continue
@@ -1973,8 +2023,8 @@ def _execute_pilot_unlocked(
                                 "best_step": result.best_step,
                                 "updates_completed": result.updates_completed,
                                 "selection_losses": {
-                                        str(key): value
-                                        for key, value in result.selection_losses.items()
+                                    str(key): value
+                                    for key, value in result.selection_losses.items()
                                 },
                                 "item_losses": list(result.item_losses),
                                 "item_loss_unit": "assistant_total_nll",
@@ -2009,9 +2059,7 @@ def _execute_pilot_unlocked(
                             "eligible_pairs": [list(pair) for pair in pairs],
                             "design_boundary": design_boundary,
                             "cell_scientific_status": (
-                                "INCONCLUSIVE"
-                                if not pairs
-                                else "PAIR_ANALYSIS_ELIGIBLE_PILOT_ONLY"
+                                "INCONCLUSIVE" if not pairs else "PAIR_ANALYSIS_ELIGIBLE_PILOT_ONLY"
                             ),
                         },
                     )
@@ -2077,9 +2125,7 @@ def _execute_pilot_unlocked(
                 "MODEL_UNAVAILABLE",
                 payload={"reason": str(exc)},
                 execution_attempt=(
-                    worker_context.execution_attempt
-                    if worker_context is not None
-                    else None
+                    worker_context.execution_attempt if worker_context is not None else None
                 ),
             )
             continue
@@ -2231,9 +2277,7 @@ def _mean_loss(
     total_nll, token_counts = _item_losses(adapter, items, prompt, readout)
     if not total_nll or not all(math.isfinite(value) for value in total_nll):
         raise ValueError("selection loss is empty or non-finite")
-    normalized = tuple(
-        total / count for total, count in zip(total_nll, token_counts, strict=True)
-    )
+    normalized = tuple(total / count for total, count in zip(total_nll, token_counts, strict=True))
     return sum(normalized) / len(normalized)
 
 
@@ -2346,8 +2390,10 @@ def _multi_position_item_metrics(
     base_payload = _scored_position_payload(base)
     changed_payload = _scored_position_payload(changed)
     path_payloads = tuple(_scored_position_payload(result) for result in path_results)
-    if base_payload is None or changed_payload is None or any(
-        payload is None for payload in path_payloads
+    if (
+        base_payload is None
+        or changed_payload is None
+        or any(payload is None for payload in path_payloads)
     ):
         return None
     base_indices, _base_gradients, base_states = base_payload
@@ -2385,8 +2431,7 @@ def _multi_position_item_metrics(
     if abs(float(primary_within)) <= epsilon or abs(cumulative_within) <= epsilon:
         return None
     sign_agreement = float(
-        math.copysign(1.0, float(primary_within))
-        == math.copysign(1.0, cumulative_within)
+        math.copysign(1.0, float(primary_within)) == math.copysign(1.0, cumulative_within)
     )
     primary_share = abs(float(primary_within)) / primary_scale
     cumulative_share = abs(cumulative_within) / cumulative_scale
@@ -2513,9 +2558,7 @@ def _prediction_rows_at_operating_point(
     return tuple(rows), tuple(signed_effects)
 
 
-def _paired_sign_agreement(
-    reference: Sequence[float], alternate: Sequence[float]
-) -> float | None:
+def _paired_sign_agreement(reference: Sequence[float], alternate: Sequence[float]) -> float | None:
     if len(reference) != len(alternate) or not reference:
         raise ValueError("sign agreement requires equal non-empty paired effects")
     maximum = max(abs(float(value)) for value in (*reference, *alternate))
@@ -2765,8 +2808,7 @@ def _enriched_pilot_protocol(
 
     protocol = dict(spec.protocol_dict())
     protocol["pilot_manifests"] = {
-        task: _manifest_protocol_payload(manifest)
-        for task, manifest in sorted(manifests.items())
+        task: _manifest_protocol_payload(manifest) for task, manifest in sorted(manifests.items())
     }
     data_group = spec.protocol_groups.get("data", {})
     raw_split_seed = data_group.get("split_seed")

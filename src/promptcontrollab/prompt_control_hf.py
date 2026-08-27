@@ -171,9 +171,7 @@ def model_slug(model_id: str) -> str:
     """Return the fixed filesystem-safe name for one registered Pilot model."""
 
     family = get_model_spec(model_id).family
-    return {"granite": "granite", "ministral": "ministral", "qwen3_5": "qwen35"}[
-        family
-    ]
+    return {"granite": "granite", "ministral": "ministral", "qwen3_5": "qwen35"}[family]
 
 
 def supervised_sequence_length(batch: SupervisedBatch) -> int:
@@ -450,6 +448,7 @@ class WhiteBoxAdapter:
         intervention: Intervention | Sequence[Intervention] | None = None,
         compute_prompt_gradient: bool = True,
         compute_state_gradients: bool = False,
+        state_gradient_indices: Sequence[int] | None = None,
     ) -> WhiteBoxResult:
         """Run a pure-text ``inputs_embeds`` forward and return explicit white-box state."""
 
@@ -470,8 +469,7 @@ class WhiteBoxAdapter:
         else:
             raise ValueError("intervention must be one intervention or an ordered sequence")
         prepared_interventions = tuple(
-            self._validate_intervention(item, hidden_size=hidden_size)
-            for item in raw_interventions
+            self._validate_intervention(item, hidden_size=hidden_size) for item in raw_interventions
         )
         layer_indices = [item.layer_index for item in prepared_interventions if item is not None]
         if len(layer_indices) != len(set(layer_indices)):
@@ -480,9 +478,17 @@ class WhiteBoxAdapter:
         device = self.input_embeddings.weight.device
         input_ids = batch.input_ids.to(device=device)
         base_embeddings = self.input_embeddings(input_ids.unsqueeze(0)).detach()
-        prompt_variable = (
-            soft_prompt.detach().to(device=device, dtype=torch.float32).clone()
-        )
+        prompt_variable = soft_prompt.detach().to(device=device, dtype=torch.float32).clone()
+        if state_gradient_indices is not None:
+            if not compute_state_gradients:
+                raise ValueError("state_gradient_indices requires compute_state_gradients=True")
+            selected_state_indices = tuple(int(index) for index in state_gradient_indices)
+            if len(set(selected_state_indices)) != len(selected_state_indices) or any(
+                index < 0 or index >= len(self.layer_handles) for index in selected_state_indices
+            ):
+                raise ValueError("state gradient indices are invalid or duplicated")
+        else:
+            selected_state_indices = tuple(range(len(self.layer_handles)))
         prompt_variable.requires_grad_(compute_prompt_gradient or compute_state_gradients)
         model_dtype = base_embeddings.dtype
         prompt_for_model = prompt_variable.to(dtype=model_dtype).unsqueeze(0)
@@ -515,9 +521,9 @@ class WhiteBoxAdapter:
         for prepared_intervention in prepared_interventions:
             if prepared_intervention is not None:
                 handles.append(
-                    self.layer_handles[
-                        prepared_intervention.layer_index
-                    ].register_forward_hook(self._intervention_hook(prepared_intervention))
+                    self.layer_handles[prepared_intervention.layer_index].register_forward_hook(
+                        self._intervention_hook(prepared_intervention)
+                    )
                 )
         try:
             outputs = self._backbone(
@@ -578,8 +584,9 @@ class WhiteBoxAdapter:
         requested: list[Any] = []
         if compute_prompt_gradient:
             requested.append(prompt_variable)
+        requested_state_names = tuple(self._state_name(index) for index in selected_state_indices)
         if compute_state_gradients:
-            requested.extend(states_with_graph.values())
+            requested.extend(states_with_graph[name] for name in requested_state_names)
         computed = (
             torch.autograd.grad(
                 scalar,
@@ -601,7 +608,7 @@ class WhiteBoxAdapter:
             gradient = torch.zeros_like(prompt_variable)
         state_gradients: dict[str, Any] = {}
         if compute_state_gradients:
-            for name in states_with_graph:
+            for name in requested_state_names:
                 state_gradient = computed[cursor]
                 cursor += 1
                 if not torch.isfinite(state_gradient).all():
@@ -779,6 +786,8 @@ class WhiteBoxAdapter:
             soft_prompt,
             readout=readout,
             compute_prompt_gradient=False,
+            compute_state_gradients=True,
+            state_gradient_indices=(layer_index,),
         )
         identity = self.forward_soft_prompt(
             batch,
@@ -787,11 +796,21 @@ class WhiteBoxAdapter:
             intervention=Intervention(layer_index, state_group, None, 1.0),
             compute_prompt_gradient=False,
         )
-        vector = torch.ones(
-            int(self.input_embeddings.weight.shape[1]),
+        state_name = self._state_name(layer_index)
+        state_gradient = baseline.state_gradients.get(state_name)
+        if state_gradient is None or getattr(state_gradient, "ndim", 0) < 1:
+            raise ValueError("readout-aligned intervention direction is unavailable")
+        reduction_dims = tuple(range(int(state_gradient.ndim) - 1))
+        vector = state_gradient.float()
+        if reduction_dims:
+            vector = vector.sum(dim=reduction_dims)
+        norm = vector.norm()
+        if not torch.isfinite(norm) or float(norm.item()) <= 0.0:
+            raise ValueError("readout-aligned intervention direction is degenerate")
+        vector = (vector / norm).to(
             device=self.input_embeddings.weight.device,
             dtype=self.input_embeddings.weight.dtype,
-        ) / math.sqrt(float(self.input_embeddings.weight.shape[1]))
+        )
         noop = self.forward_soft_prompt(
             batch,
             soft_prompt,
@@ -803,14 +822,14 @@ class WhiteBoxAdapter:
             batch,
             soft_prompt,
             readout=readout,
-            intervention=Intervention(layer_index, state_group, vector, 0.1),
+            intervention=Intervention(layer_index, state_group, vector, 1.0),
             compute_prompt_gradient=False,
         )
         negative = self.forward_soft_prompt(
             batch,
             soft_prompt,
             readout=readout,
-            intervention=Intervention(layer_index, state_group, vector, -0.1),
+            intervention=Intervention(layer_index, state_group, vector, -1.0),
             compute_prompt_gradient=False,
         )
         return InterventionControls(

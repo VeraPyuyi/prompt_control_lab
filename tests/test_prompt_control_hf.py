@@ -183,9 +183,7 @@ class FakeBackbone(torch.nn.Module):  # type: ignore[name-defined,misc]
             states.append(hidden)
         returned_hidden = hidden[:, -sequence_length:]
         returned_states = (
-            tuple(state[:, -sequence_length:] for state in states)
-            if use_cache
-            else tuple(states)
+            tuple(state[:, -sequence_length:] for state in states) if use_cache else tuple(states)
         )
         cache = past_key_values
         if use_cache and self.cache_enabled:
@@ -329,9 +327,7 @@ def test_registry_and_architecture_fail_closed() -> None:
     class UnsupportedTextBackbone(FakeBackbone):
         pass
 
-    unsupported_text = Mistral3ForConditionalGeneration(
-        language_model_type=UnsupportedTextBackbone
-    )
+    unsupported_text = Mistral3ForConditionalGeneration(language_model_type=UnsupportedTextBackbone)
     with pytest.raises(ValueError, match="unsupported text backbone"):
         create_whitebox_adapter(MINISTRAL_MODEL_ID, unsupported_text, FakeTokenizer())
 
@@ -407,9 +403,9 @@ def test_official_template_target_spans_define_ecqa_choice_readout() -> None:
     readout = build_item_readout(adapter, item, task="ecqa")
     expected = {
         label: int(
-            adapter.encode_supervised("choose one", label).input_ids[
-                adapter.encode_supervised("choose one", label).target_start
-            ].item()
+            adapter.encode_supervised("choose one", label)
+            .input_ids[adapter.encode_supervised("choose one", label).target_start]
+            .item()
         )
         for label in "ABCDE"
     }
@@ -517,9 +513,7 @@ def test_granite_preserves_official_logits_scaling() -> None:
 
     assert scaled_result.logits == pytest.approx(unit_result.logits / 2.0)
     assert scaled_result.logit_positions == unit_result.logit_positions
-    local_pre_answer = scaled_result.logit_positions.index(
-        scaled_result.shifted_pre_answer_index
-    )
+    local_pre_answer = scaled_result.logit_positions.index(scaled_result.shifted_pre_answer_index)
     scores = scaled_result.logits[0, local_pre_answer]
     expected_readout = scores[target_id] - torch.logsumexp(
         scores[torch.tensor([target_id + 1, target_id + 2])],
@@ -546,9 +540,7 @@ def test_forward_projects_only_supervised_prediction_positions() -> None:
         compute_prompt_gradient=False,
     )
 
-    expected_positions = tuple(
-        range(batch.target_start + 1, batch.target_end + 1)
-    )
+    expected_positions = tuple(range(batch.target_start + 1, batch.target_end + 1))
     assert model.lm_head.forward_shapes == [(1, len(expected_positions), 6)]
     assert result.logits.shape == (1, len(expected_positions), 257)
     assert result.logit_positions == expected_positions

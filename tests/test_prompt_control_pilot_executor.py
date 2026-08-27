@@ -676,6 +676,39 @@ def test_training_recipe_runs_frozen_updates_and_can_resume(tmp_path: Path) -> N
     assert first.prompt.dtype == np.float32
 
 
+def test_training_parallel_microbatches_preserve_the_frozen_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from promptcontrollab.prompt_control_pilot_executor import (
+        FrozenTrainingRecipe,
+        train_soft_prompt,
+    )
+
+    recipe = FrozenTrainingRecipe(
+        updates=2,
+        checkpoint_steps=(0, 1, 2),
+        effective_batch_size=4,
+    )
+    monkeypatch.setenv("PCL_PILOT_MICROBATCH_PARALLELISM", "1")
+    serial = train_soft_prompt(
+        _FakeAdapter("ibm-granite/granite-4.1-8b"),
+        _manifest(),
+        seed=1101,
+        recipe=recipe,
+    )
+    monkeypatch.setenv("PCL_PILOT_MICROBATCH_PARALLELISM", "2")
+    parallel = train_soft_prompt(
+        _FakeAdapter("ibm-granite/granite-4.1-8b"),
+        _manifest(),
+        seed=1101,
+        recipe=recipe,
+    )
+
+    np.testing.assert_allclose(parallel.prompt, serial.prompt)
+    assert parallel.best_step == serial.best_step
+    assert parallel.selection_losses == serial.selection_losses
+
+
 def test_item_loss_contract_stores_total_nll_and_mean_loss_normalizes_once() -> None:
     from promptcontrollab.prompt_control_hf import ReadoutSpec
     from promptcontrollab.prompt_control_pilot_executor import _item_losses, _mean_loss
@@ -746,15 +779,11 @@ def test_p0_gate_and_qwen_routing_are_separate() -> None:
         for step in granite_adapter.steps
     )
     assert {step["readout"].kind for step in granite_adapter.steps} == {"choice_log_odds"}
-    assert {
-        row["item_id"] for row in granite.routing["factorial"]["measurements"]
-    } == {"p0", "p1"}
+    assert {row["item_id"] for row in granite.routing["factorial"]["measurements"]} == {"p0", "p1"}
     assert {row["item_id"] for row in granite.routing["controls"]} == {"p0", "p1"}
     assert set(qwen.routing) == {"full_attention", "deltanet"}
     assert "factorial" not in qwen.routing
-    assert {
-        row["item_id"] for row in qwen.routing["full_attention"]["readouts"]
-    } == {"p0", "p1"}
+    assert {row["item_id"] for row in qwen.routing["full_attention"]["readouts"]} == {"p0", "p1"}
 
 
 def test_scale_probe_selects_one_scale_jointly_across_both_tasks() -> None:
@@ -1015,13 +1044,9 @@ def test_executor_writes_internal_store_and_keeps_pilot_inconclusive(tmp_path: P
     result = execute_pilot(spec, dependencies=dependencies)
 
     assert result.scientific_status == "INCONCLUSIVE"
-    protocol = json.loads(
-        (tmp_path / "evidence" / "protocol.json").read_text(encoding="utf-8")
-    )
+    protocol = json.loads((tmp_path / "evidence" / "protocol.json").read_text(encoding="utf-8"))
     assert protocol["pilot_manifests"]["ecqa"]["pools"]["p0"][0]["item_id"] == "p0"
-    assert protocol["pilot_manifests"]["math"]["pools"]["pseudo_heldout"][0][
-        "item_id"
-    ] == "h0"
+    assert protocol["pilot_manifests"]["math"]["pools"]["pseudo_heldout"][0]["item_id"] == "h0"
     assert protocol["random_streams"] == {
         "data_split_seed": None,
         "training_seeds": [1101],
@@ -1109,9 +1134,9 @@ def test_single_model_worker_writes_only_its_private_shard(
     assert result.lifecycle_status == "COMPLETE"
     assert result.evidence_dir == shard
     assert shard_status["lifecycle_status"] == "COMPLETE"
-    assert {
-        (run["model_id"], run["lifecycle_status"]) for run in shard_status["runs"]
-    } == {(granite, "COMPLETE")}
+    assert {(run["model_id"], run["lifecycle_status"]) for run in shard_status["runs"]} == {
+        (granite, "COMPLETE")
+    }
     assert not evidence_dir.joinpath("protocol.json").exists()
     assert not budget.exists()
 
@@ -1375,9 +1400,10 @@ def test_worker_attempt_one_cannot_erase_attempt_zero_invalid_science(
         attempt=0,
     )
     execute_pilot(spec, dependencies=invalid_dependencies)
-    assert json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))[
-        "scientific_status"
-    ] == "INVALID"
+    assert (
+        json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))["scientific_status"]
+        == "INVALID"
+    )
 
     _set_worker_environment(
         monkeypatch,
@@ -1394,9 +1420,10 @@ def test_worker_attempt_one_cannot_erase_attempt_zero_invalid_science(
         ),
     )
 
-    assert json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))[
-        "scientific_status"
-    ] == "INVALID"
+    assert (
+        json.loads((shard / "pilot_status.json").read_text(encoding="utf-8"))["scientific_status"]
+        == "INVALID"
+    )
 
 
 def test_default_runtime_persists_total_gpu_budget_across_worker_instances(
@@ -1453,6 +1480,7 @@ def test_worker_default_runtime_uses_shared_canonical_budget_path(
 
     assert runtime._budget_ledger.path == budget
 
+
 def test_training_status_exposes_structurally_underpowered_pair_gate(tmp_path: Path) -> None:
     from promptcontrollab.prompt_control_pilot_executor import (
         PilotExecutionDependencies,
@@ -1484,9 +1512,7 @@ def test_training_status_exposes_structurally_underpowered_pair_gate(tmp_path: P
         ),
     )
 
-    status = json.loads(
-        (tmp_path / "evidence" / "pilot_status.json").read_text(encoding="utf-8")
-    )
+    status = json.loads((tmp_path / "evidence" / "pilot_status.json").read_text(encoding="utf-8"))
     assert "structurally_underpowered_equivalence_gate" in status["scientific_reason"]
     records = (tmp_path / "evidence" / "records.jsonl").read_text(encoding="utf-8")
     assert "pair_dependent_analysis_enabled" in records
@@ -1499,9 +1525,11 @@ def test_runner_dispatches_pilot_mode_before_fixed_export(
 
     source = Path(__file__).resolve().parents[1] / "examples/prompt_control_iclr26.yaml"
     spec_path = tmp_path / "pilot.yaml"
-    exclusive_protocol = source.read_text(encoding="utf-8").replace(
-        "../runs/prompt-control-iclr26-three-model-pilot", "evidence"
-    ).split("  gpu_sharing:\n", maxsplit=1)[0]
+    exclusive_protocol = (
+        source.read_text(encoding="utf-8")
+        .replace("../runs/prompt-control-iclr26-three-model-pilot", "evidence")
+        .split("  gpu_sharing:\n", maxsplit=1)[0]
+    )
     spec_path.write_text(
         exclusive_protocol,
         encoding="utf-8",
@@ -1550,9 +1578,7 @@ def test_runner_dispatches_pilot_mode_before_fixed_export(
     assert called == ["pilot_training"]
     assert summary["status"] == "INCONCLUSIVE"
     assert {path.name for path in (tmp_path / "out").iterdir()} == set(runner.OUTPUT_FILENAMES)
-    exported = "\n".join(
-        path.read_text(encoding="utf-8") for path in (tmp_path / "out").iterdir()
-    )
+    exported = "\n".join(path.read_text(encoding="utf-8") for path in (tmp_path / "out").iterdir())
     assert "records.jsonl" not in exported
     assert "tensor_shards" not in exported
     assert "runtime_budget.json" not in exported

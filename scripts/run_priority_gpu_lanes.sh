@@ -129,6 +129,7 @@ PY
     PCL_PILOT_EXECUTION_ATTEMPT=1 \
     PCL_PILOT_DEFER_OUTPUTS=1 \
     PCL_PILOT_GPU_INDEX="${gpu_index}" \
+    PCL_PILOT_MICROBATCH_PARALLELISM=2 \
       "${python_executable}" -m promptcontrollab diagnose prompt-control \
       --spec "${spec_path}" \
       --out "${out_dir}"
