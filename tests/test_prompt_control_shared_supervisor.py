@@ -595,6 +595,222 @@ def test_model_worker_process_uses_existing_public_command_and_closed_environmen
     assert os.getpid() > 0  # process handles are never part of the launch payload
 
 
+def test_model_worker_process_prefers_an_explicit_isolated_python(tmp_path: Path) -> None:
+    import subprocess
+
+    from promptcontrollab.prompt_control_shared_supervisor import (
+        WorkerLaunch,
+        WorkerResult,
+        launch_model_worker_process,
+    )
+
+    isolated_python = (tmp_path / "envs" / "granite" / "bin" / "python").resolve()
+    isolated_python.parent.mkdir(parents=True)
+    isolated_python.write_text("", encoding="utf-8")
+    launch = WorkerLaunch(
+        model_id=GRANITE,
+        gpu_index=3,
+        evidence_dir=(tmp_path / "canonical.workers" / "granite").resolve(),
+        budget_path=(tmp_path / "canonical" / "runtime_budget.json").resolve(),
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        python_executable=isolated_python,
+    )
+    commands: list[list[str]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    result = launch_model_worker_process(
+        launch,
+        run=run,
+        inspect=lambda model_id: WorkerResult.complete(model_id),
+        base_environment={},
+    )
+
+    assert result == WorkerResult.complete(GRANITE)
+    assert commands[0][0] == str(isolated_python)
+
+
+def test_default_runtime_profiles_models_in_fresh_isolated_processes(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    import promptcontrollab.prompt_control_pilot_executor as pilot_executor
+    from promptcontrollab.prompt_control_hf import model_slug
+    from promptcontrollab.prompt_control_shared_supervisor import (
+        _DefaultSharedSupervisorRuntime,
+    )
+
+    environment_names = {
+        GRANITE: "granite",
+        MINISTRAL: "ministral",
+        QWEN: "qwen35",
+    }
+    expected_pythons: dict[str, Path] = {}
+    for model_id, environment_name in environment_names.items():
+        executable = (
+            tmp_path / "envs" / environment_name / "bin" / "python"
+        ).resolve()
+        executable.parent.mkdir(parents=True)
+        executable.write_text("", encoding="utf-8")
+        expected_pythons[model_id] = executable
+
+    parent_adapter_calls: list[str] = []
+    monkeypatch.setattr(
+        pilot_executor,
+        "build_default_pilot_dependencies",
+        lambda spec: SimpleNamespace(
+            prepare_model=lambda model_id: None,
+            load_manifest=lambda task: object(),
+            acquire_adapter=lambda model_id: parent_adapter_calls.append(model_id),
+        ),
+    )
+    commands: list[tuple[list[str], dict[str, str]]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        commands.append((command, environment))
+        model_id = command[command.index("--model") + 1]
+        gpu_index = int(command[command.index("--gpu-index") + 1])
+        profile_root = Path(command[command.index("--runtime-profile-root") + 1])
+        profile_path = profile_root / model_slug(model_id) / "profile.json"
+        profile_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_path.write_text(
+            json.dumps(
+                {
+                    "model_id": model_id,
+                    "software_environment": {
+                        "python": "3.10",
+                        "pytorch": "test",
+                        "transformers": "test",
+                        "cuda": "test",
+                        "dtype": "bfloat16",
+                        "quantization": "none",
+                    },
+                    "gpu_index": gpu_index,
+                    "memory_policy": dict(
+                        _spec(tmp_path).protocol_groups["runtime"]["gpu_sharing"]
+                    ),
+                    "tasks": [
+                        {
+                            "task": task,
+                            "peak_allocated_mib": 1000.0,
+                            "peak_reserved_mib": 1200.0,
+                            "elapsed_seconds": 1.0,
+                            "identity_max_error": 0.0,
+                            "finite": True,
+                            "eligible": True,
+                            "reason": "eligible",
+                        }
+                        for task in ("ecqa", "math")
+                    ],
+                    "peak_allocated_mib": 1000.0,
+                    "peak_reserved_mib": 1200.0,
+                    "elapsed_seconds": 2.0,
+                    "identity_max_error": 0.0,
+                    "finite": True,
+                    "eligible": True,
+                    "reason": "eligible",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, stdout="discard", stderr="")
+
+    runtime = _DefaultSharedSupervisorRuntime(
+        _spec(tmp_path),
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        run_process=run,
+        base_environment={"SAFE_PARENT_VALUE": "kept", "PCL_UNREVIEWED": "drop"},
+    )
+    profiles = [runtime.profile_model(model_id, 3) for model_id in MODELS]
+
+    assert all(profile["eligible"] is True for profile in profiles)
+    assert parent_adapter_calls == []
+    assert [Path(command[0]) for command, _ in commands] == [
+        expected_pythons[model_id] for model_id in MODELS
+    ]
+    assert len({Path(command[0]) for command, _ in commands}) == 3
+    for (command, environment), model_id in zip(commands, MODELS, strict=True):
+        assert command[1:4] == [
+            "-m",
+            "promptcontrollab.prompt_control_shared_supervisor",
+            "_profile-model",
+        ]
+        assert command[command.index("--model") + 1] == model_id
+        assert environment["CUDA_VISIBLE_DEVICES"] == "3"
+        assert environment["SAFE_PARENT_VALUE"] == "kept"
+        assert not any(key.startswith("PCL_") for key in environment)
+
+
+def test_default_runtime_injects_model_environment_and_fails_closed_when_missing(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import promptcontrollab.prompt_control_shared_supervisor as supervisor
+    from promptcontrollab.prompt_control_hf import model_slug
+    from promptcontrollab.prompt_control_shared_supervisor import (
+        WorkerLaunch,
+        WorkerResult,
+        _DefaultSharedSupervisorRuntime,
+    )
+
+    expected: dict[str, Path] = {}
+    for model_id, name in (
+        (GRANITE, "granite"),
+        (MINISTRAL, "ministral"),
+        (QWEN, "qwen35"),
+    ):
+        executable = (tmp_path / "envs" / name / "bin" / "python").resolve()
+        executable.parent.mkdir(parents=True)
+        executable.write_text("", encoding="utf-8")
+        expected[model_id] = executable
+
+    captured: dict[str, Path | None] = {}
+
+    def launch_worker(launch: WorkerLaunch, **kwargs: object) -> WorkerResult:
+        del kwargs
+        captured[launch.model_id] = launch.python_executable
+        return WorkerResult.complete(launch.model_id)
+
+    monkeypatch.setattr(supervisor, "launch_model_worker_process", launch_worker)
+    runtime = _DefaultSharedSupervisorRuntime(
+        _spec(tmp_path),
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+    )
+    for model_id in MODELS:
+        runtime.run_worker(
+            WorkerLaunch(
+                model_id=model_id,
+                gpu_index=3,
+                evidence_dir=(tmp_path / "workers" / model_slug(model_id)).resolve(),
+                budget_path=(tmp_path / "canonical" / "runtime_budget.json").resolve(),
+                spec_path=(tmp_path / "experiment.yaml").resolve(),
+                out_dir=(tmp_path / "out").resolve(),
+            )
+        )
+
+    assert captured == expected
+    expected[QWEN].unlink()
+    unavailable = runtime.profile_model(QWEN, 3)
+    assert unavailable == {
+        "model_id": QWEN,
+        "gpu_index": 3,
+        "eligible": False,
+        "reason": "model_environment_unavailable",
+    }
+
+
 def test_model_worker_process_retries_only_classified_resource_environment_exit(
     tmp_path: Path,
 ) -> None:

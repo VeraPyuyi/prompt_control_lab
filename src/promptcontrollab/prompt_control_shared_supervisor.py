@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Protocol, cast
@@ -33,6 +33,58 @@ _FAILURE_KINDS = frozenset(
     {"none", "resource", "environment", "scientific", "evidence", "capability"}
 )
 _RETRYABLE_FAILURE_KINDS = frozenset({"resource", "environment"})
+_MODEL_ENVIRONMENT_NAMES = {
+    "ibm-granite/granite-4.1-8b": "granite",
+    "mistralai/Ministral-3-8B-Instruct-2512-BF16": "ministral",
+    "Qwen/Qwen3.5-9B": "qwen35",
+}
+_RUNTIME_PROFILE_FIELDS = frozenset(
+    {
+        "model_id",
+        "software_environment",
+        "gpu_index",
+        "memory_policy",
+        "tasks",
+        "peak_allocated_mib",
+        "peak_reserved_mib",
+        "elapsed_seconds",
+        "identity_max_error",
+        "finite",
+        "eligible",
+        "reason",
+    }
+)
+_RUNTIME_PROFILE_TASK_FIELDS = frozenset(
+    {
+        "task",
+        "peak_allocated_mib",
+        "peak_reserved_mib",
+        "elapsed_seconds",
+        "identity_max_error",
+        "finite",
+        "eligible",
+        "reason",
+    }
+)
+_RUNTIME_PROFILE_ENVIRONMENT_FIELDS = frozenset(
+    {"python", "pytorch", "transformers", "cuda", "dtype", "quantization"}
+)
+_RUNTIME_PROFILE_POLICY_FIELDS = frozenset(
+    {
+        "mode",
+        "admission_window_seconds",
+        "poll_seconds",
+        "minimum_free_memory_mib",
+        "process_memory_cap_mib",
+        "reserve_memory_mib",
+        "maximum_external_growth_mib",
+        "maximum_median_utilization_percent",
+        "maximum_peak_utilization_percent",
+        "emergency_free_memory_mib",
+        "external_growth_stop_mib",
+        "maximum_parallel_models",
+    }
+)
 
 
 class SharedSupervisorSpec(Protocol):
@@ -135,6 +187,7 @@ class WorkerLaunch:
     budget_path: Path
     spec_path: Path
     out_dir: Path
+    python_executable: Path | None = None
     resource_attempt: int = 0
     execution_attempt: int = 1
 
@@ -155,6 +208,8 @@ class WorkerLaunch:
         ):
             if not path.is_absolute():
                 raise ValueError(f"worker launch {name} must be absolute")
+        if self.python_executable is not None and not self.python_executable.is_absolute():
+            raise ValueError("worker launch python_executable must be absolute")
 
     @property
     def environment(self) -> dict[str, str]:
@@ -471,7 +526,7 @@ def launch_model_worker_process(
     }
     environment.update(launch.environment)
     command = [
-        sys.executable,
+        str(launch.python_executable or Path(sys.executable)),
         "-m",
         "promptcontrollab",
         "diagnose",
@@ -517,6 +572,127 @@ def launch_model_worker_process(
         reason,
         attempts_consumed=launch.resource_attempt + 1,
     )
+
+
+def launch_model_profile_process(
+    *,
+    model_id: str,
+    gpu_index: int,
+    python_executable: Path,
+    spec_path: Path,
+    runtime_profile_root: Path,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    base_environment: Mapping[str, str] | None = None,
+) -> Mapping[str, object]:
+    """Run one compatibility profile before CUDA exists in the parent process."""
+
+    for name, path in (
+        ("python_executable", python_executable),
+        ("spec_path", spec_path),
+        ("runtime_profile_root", runtime_profile_root),
+    ):
+        if not path.is_absolute():
+            raise ValueError(f"profile launch {name} must be absolute")
+    if not python_executable.is_file():
+        return _profile_failure(model_id, gpu_index, "model_environment_unavailable")
+    source_environment = dict(os.environ if base_environment is None else base_environment)
+    environment = {
+        key: value for key, value in source_environment.items() if not key.startswith("PCL_")
+    }
+    environment["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+    command = [
+        str(python_executable),
+        "-m",
+        "promptcontrollab.prompt_control_shared_supervisor",
+        "_profile-model",
+        "--spec",
+        str(spec_path),
+        "--model",
+        model_id,
+        "--gpu-index",
+        str(gpu_index),
+        "--runtime-profile-root",
+        str(runtime_profile_root),
+    ]
+    try:
+        completed = run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except OSError:
+        return _profile_failure(model_id, gpu_index, "profile_process_failed")
+    if completed.returncode != 0:
+        return _profile_failure(model_id, gpu_index, "profile_process_failed")
+    profile_path = runtime_profile_root / model_slug(model_id) / "profile.json"
+    try:
+        raw_profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        return _validate_runtime_profile(
+            raw_profile,
+            model_id=model_id,
+            gpu_index=gpu_index,
+        )
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return _profile_failure(model_id, gpu_index, "profile_artifact_invalid")
+
+
+def _profile_failure(model_id: str, gpu_index: int, reason: str) -> Mapping[str, object]:
+    return {
+        "model_id": model_id,
+        "gpu_index": gpu_index,
+        "eligible": False,
+        "reason": reason,
+    }
+
+
+def _validate_runtime_profile(
+    value: object,
+    *,
+    model_id: str,
+    gpu_index: int,
+) -> Mapping[str, object]:
+    if not isinstance(value, dict) or set(value) != _RUNTIME_PROFILE_FIELDS:
+        raise ValueError("runtime profile fields do not match the allowlist")
+    if value.get("model_id") != model_id or value.get("gpu_index") != gpu_index:
+        raise ValueError("runtime profile assignment does not match its launch")
+    if not isinstance(value.get("finite"), bool) or not isinstance(
+        value.get("eligible"), bool
+    ):
+        raise ValueError("runtime profile status fields must be booleans")
+    reason = value.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("runtime profile reason must be non-empty")
+    software = value.get("software_environment")
+    if (
+        not isinstance(software, dict)
+        or set(software) != _RUNTIME_PROFILE_ENVIRONMENT_FIELDS
+        or not all(isinstance(item, str) for item in software.values())
+    ):
+        raise ValueError("runtime profile software environment is invalid")
+    policy = value.get("memory_policy")
+    if not isinstance(policy, dict) or set(policy) != _RUNTIME_PROFILE_POLICY_FIELDS:
+        raise ValueError("runtime profile memory policy is invalid")
+    tasks = value.get("tasks")
+    if not isinstance(tasks, list) or len(tasks) != 2:
+        raise ValueError("runtime profile must contain two task probes")
+    task_names: set[str] = set()
+    for task in tasks:
+        if not isinstance(task, dict) or set(task) != _RUNTIME_PROFILE_TASK_FIELDS:
+            raise ValueError("runtime task profile fields do not match the allowlist")
+        task_name = task.get("task")
+        task_reason = task.get("reason")
+        if task_name not in {"ecqa", "math"} or not isinstance(task_reason, str):
+            raise ValueError("runtime task profile identity is invalid")
+        if not isinstance(task.get("finite"), bool) or not isinstance(
+            task.get("eligible"), bool
+        ):
+            raise ValueError("runtime task profile status fields must be booleans")
+        task_names.add(cast(str, task_name))
+    if task_names != {"ecqa", "math"}:
+        raise ValueError("runtime profile task probes must be distinct")
+    return cast(Mapping[str, object], value)
 
 
 def build_shared_worker_dependencies(
@@ -891,6 +1067,8 @@ class _DefaultSharedSupervisorRuntime:
         *,
         spec_path: Path,
         out_dir: Path,
+        run_process: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        base_environment: Mapping[str, str] | None = None,
     ) -> None:
         self.spec = spec
         self.spec_path = spec_path
@@ -900,12 +1078,14 @@ class _DefaultSharedSupervisorRuntime:
         self.canonical_root = spec.evidence_dir.resolve(strict=False)
         self.worker_root = Path(f"{self.canonical_root}.workers")
         evidence_parent = self.canonical_root.parent
-        pilot_root = (
+        self.pilot_root = (
             evidence_parent.parent
             if evidence_parent.name.casefold() == "evidence"
             else evidence_parent
         )
-        self.profile_root = pilot_root / "runtime_profiles"
+        self.profile_root = self.pilot_root / "runtime_profiles"
+        self.run_process = run_process or subprocess.run
+        self.base_environment = base_environment
         self.lock_root = Path(
             os.environ.get("PCL_PILOT_LOCK_DIR", "/tmp/pcl-pilot-locks")
         )
@@ -969,59 +1149,22 @@ class _DefaultSharedSupervisorRuntime:
         return selected
 
     def profile_model(self, model_id: str, gpu_index: int) -> Mapping[str, object]:
-        from promptcontrollab.prompt_control_pilot_executor import (
-            PilotWorkerContext,
-            profile_model_runtime,
-        )
-        from promptcontrollab.prompt_control_pilot_runtime import (
-            PersistentGpuBudgetMeter,
-            apply_torch_process_memory_cap,
-            system_gpu_snapshot,
-        )
-
-        self.base_dependencies.prepare_model(model_id)
-        if not self.manifests:
-            self.manifests = {
-                task: self.base_dependencies.load_manifest(task)
-                for task in ("ecqa", "math")
-            }
-        shard = (self.worker_root / model_slug(model_id)).resolve(strict=False)
-        context = PilotWorkerContext(
-            model_id=model_id,
-            evidence_dir=shard,
-            budget_path=(self.canonical_root / "runtime_budget.json").resolve(
-                strict=False
-            ),
-            execution_attempt=1,
-            gpu_index=gpu_index,
-        )
-        dependencies = build_shared_worker_dependencies(
-            self.spec,
-            base_dependencies=self.base_dependencies,
-            worker_context=context,
-            snapshot=system_gpu_snapshot,
-            apply_memory_cap=apply_torch_process_memory_cap,
-            meter_factory=lambda path: PersistentGpuBudgetMeter(path),
-        )
         try:
-            import torch
-        except ImportError as exc:
-            raise RuntimeError("PyTorch is required for shared runtime profiling") from exc
-        assert dependencies.adapter_session is not None
-        return cast(
-            Mapping[str, object],
-            profile_model_runtime(
-                self.spec,
+            python_executable = self._model_python_executable(model_id)
+        except (OSError, ValueError):
+            return _profile_failure(
                 model_id,
-                adapter_session_factory=dependencies.adapter_session,
-                manifests=self.manifests,
-                gpu_index=gpu_index,
-                runtime_profile_root=self.profile_root,
-                reset_peak_memory=lambda _index: torch.cuda.reset_peak_memory_stats(0),
-                synchronize=lambda _index: torch.cuda.synchronize(0),
-                peak_allocated_bytes=lambda _index: torch.cuda.max_memory_allocated(0),
-                peak_reserved_bytes=lambda _index: torch.cuda.max_memory_reserved(0),
-            ),
+                gpu_index,
+                "model_environment_unavailable",
+            )
+        return launch_model_profile_process(
+            model_id=model_id,
+            gpu_index=gpu_index,
+            python_executable=python_executable,
+            spec_path=self.spec_path,
+            runtime_profile_root=self.profile_root,
+            run=self.run_process,
+            base_environment=self.base_environment,
         )
 
     def inspect_worker(self, model_id: str) -> WorkerResult | None:
@@ -1031,10 +1174,35 @@ class _DefaultSharedSupervisorRuntime:
         )
 
     def run_worker(self, launch: WorkerLaunch) -> WorkerResult:
+        try:
+            isolated_launch = replace(
+                launch,
+                python_executable=self._model_python_executable(launch.model_id),
+            )
+        except (OSError, ValueError):
+            return WorkerResult.failed(
+                launch.model_id,
+                "environment",
+                "model_environment_unavailable",
+                attempts_consumed=launch.resource_attempt + 1,
+            )
         return launch_model_worker_process(
-            launch,
+            isolated_launch,
+            run=self.run_process,
             inspect=lambda model_id: self.inspect_worker(model_id),
+            base_environment=self.base_environment,
         )
+
+    def _model_python_executable(self, model_id: str) -> Path:
+        environment_name = _MODEL_ENVIRONMENT_NAMES.get(model_id)
+        if environment_name is None:
+            raise ValueError("model has no declared isolated environment")
+        executable = (
+            self.pilot_root / "envs" / environment_name / "bin" / "python"
+        ).resolve(strict=False)
+        if not executable.is_file():
+            raise FileNotFoundError("declared isolated model environment is unavailable")
+        return executable
 
     def mark_terminal_model(self, model_id: str, reason: str) -> None:
         write_terminal_model_shard(
@@ -1090,3 +1258,124 @@ class _DefaultSharedSupervisorRuntime:
             manifests=self.manifests,
             seeds=seeds,
         )
+
+
+class _ProfileBudgetMeter:
+    """Keep compatibility probes outside the scientific worker budget store."""
+
+    def start(self) -> _ProfileBudgetMeter:
+        return self
+
+    def checkpoint(self) -> float:
+        return 0.0
+
+    def close(self) -> float:
+        return 0.0
+
+
+def _execute_private_model_profile(
+    *,
+    spec_path: Path,
+    model_id: str,
+    gpu_index: int,
+    runtime_profile_root: Path,
+) -> None:
+    """Execute one model probe inside its already-isolated child process."""
+
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != str(gpu_index):
+        raise ValueError("private profile process GPU visibility is not isolated")
+    from promptcontrollab.prompt_control_pilot_executor import (
+        PilotWorkerContext,
+        build_default_pilot_dependencies,
+        profile_model_runtime,
+    )
+    from promptcontrollab.prompt_control_pilot_runtime import (
+        apply_torch_process_memory_cap,
+        system_gpu_snapshot,
+    )
+    from promptcontrollab.prompt_control_runner import load_prompt_control_spec
+
+    spec = load_prompt_control_spec(spec_path)
+    _require_shared_mode(spec)
+    if model_id not in _model_ids(spec):
+        raise ValueError("private profile model is not declared by the Pilot")
+    if spec.evidence_dir is None:
+        raise ValueError("private profile requires evidence_dir")
+    canonical_root = spec.evidence_dir.resolve(strict=False)
+    evidence_parent = canonical_root.parent
+    pilot_root = (
+        evidence_parent.parent
+        if evidence_parent.name.casefold() == "evidence"
+        else evidence_parent
+    )
+    expected_profile_root = (pilot_root / "runtime_profiles").resolve(strict=False)
+    if runtime_profile_root.resolve(strict=False) != expected_profile_root:
+        raise ValueError("private profile root is outside the deterministic Pilot layout")
+
+    base = build_default_pilot_dependencies(spec)
+    base.prepare_model(model_id)
+    manifests = {task: base.load_manifest(task) for task in ("ecqa", "math")}
+    context = PilotWorkerContext(
+        model_id=model_id,
+        evidence_dir=(Path(f"{canonical_root}.workers") / model_slug(model_id)).resolve(
+            strict=False
+        ),
+        budget_path=(canonical_root / "runtime_budget.json").resolve(strict=False),
+        execution_attempt=1,
+        gpu_index=gpu_index,
+    )
+    dependencies = build_shared_worker_dependencies(
+        spec,
+        base_dependencies=base,
+        worker_context=context,
+        snapshot=system_gpu_snapshot,
+        apply_memory_cap=apply_torch_process_memory_cap,
+        meter_factory=lambda path: _ProfileBudgetMeter(),
+    )
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("PyTorch is required for shared runtime profiling") from exc
+    if dependencies.adapter_session is None:
+        raise RuntimeError("private profile adapter session is unavailable")
+    profile = profile_model_runtime(
+        spec,
+        model_id,
+        adapter_session_factory=dependencies.adapter_session,
+        manifests=manifests,
+        gpu_index=gpu_index,
+        runtime_profile_root=runtime_profile_root,
+        reset_peak_memory=lambda _index: torch.cuda.reset_peak_memory_stats(0),
+        synchronize=lambda _index: torch.cuda.synchronize(0),
+        peak_allocated_bytes=lambda _index: torch.cuda.max_memory_allocated(0),
+        peak_reserved_bytes=lambda _index: torch.cuda.max_memory_reserved(0),
+    )
+    _validate_runtime_profile(profile, model_id=model_id, gpu_index=gpu_index)
+
+
+def _private_module_main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not arguments or arguments[0] != "_profile-model":
+        return 2
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--spec", required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--gpu-index", required=True, type=int)
+    parser.add_argument("--runtime-profile-root", required=True)
+    parsed = parser.parse_args(arguments[1:])
+    try:
+        _execute_private_model_profile(
+            spec_path=Path(parsed.spec).resolve(strict=False),
+            model_id=str(parsed.model),
+            gpu_index=int(parsed.gpu_index),
+            runtime_profile_root=Path(parsed.runtime_profile_root).resolve(strict=False),
+        )
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised as an isolated process
+    raise SystemExit(_private_module_main())
