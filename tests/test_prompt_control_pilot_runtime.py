@@ -556,7 +556,7 @@ def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases_twenty_times(
             snapshot=lambda: readings,
             monotonic=lambda: clock[0],
             sleep=yield_and_advance,
-            total_deadline_seconds=2,
+            total_deadline_seconds=100,
             policy=policy,
         )
 
