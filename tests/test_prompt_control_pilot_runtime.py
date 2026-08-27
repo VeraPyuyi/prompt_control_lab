@@ -532,7 +532,9 @@ def test_shared_lease_recheck_rejects_a_smaller_current_process_cap(
         )
 
 
-def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases(tmp_path: Path) -> None:
+def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases_twenty_times(
+    tmp_path: Path,
+) -> None:
     from promptcontrollab.prompt_control_pilot_runtime import acquire_shared_gpu_lease
     from promptcontrollab.prompt_control_shared_gpu import SharedGpuPolicy
 
@@ -550,13 +552,14 @@ def test_concurrent_shared_acquisitions_hold_distinct_gpu_leases(tmp_path: Path)
             policy=policy,
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        leases = tuple(pool.map(acquire_one, range(2)))
-    try:
-        assert {lease.gpu_index for lease in leases} == {0, 1}
-    finally:
-        for lease in leases:
-            lease.lock.release()
+    for _attempt in range(20):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            leases = tuple(pool.map(acquire_one, range(2)))
+        try:
+            assert {lease.gpu_index for lease in leases} == {0, 1}
+        finally:
+            for lease in leases:
+                lease.lock.release()
 
 
 def test_lost_shared_lease_race_cannot_launch(tmp_path: Path) -> None:
@@ -1346,6 +1349,60 @@ def test_kernel_lock_file_persists_and_stale_metadata_is_not_ownership(tmp_path:
     assert path.exists()
     with ExclusiveFileLock(path):
         pass
+    assert path.read_text(encoding="ascii") == "free\n"
+
+
+def test_free_or_missing_gpu_lease_state_never_probes_the_kernel_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    path = tmp_path / "gpu-0.lock"
+
+    def unexpected_probe(_descriptor: int, _path: Path) -> None:
+        raise AssertionError("free GPU liveness must not acquire a kernel lock")
+
+    monkeypatch.setattr(runtime, "_acquire_kernel_lock", unexpected_probe)
+
+    assert runtime._gpu_lease_is_live(path) is False
+    assert not path.exists()
+    path.write_bytes(b"free\n")
+    assert runtime._gpu_lease_is_live(path) is False
+    assert path.read_text(encoding="ascii") == "free\n"
+
+
+def test_explicit_held_gpu_state_probes_and_reports_live_owner(tmp_path: Path) -> None:
+    import os
+
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    path = tmp_path / "gpu-0.lock"
+    owner = runtime.ExclusiveFileLock(path).acquire()
+    try:
+        descriptor = owner._descriptor
+        assert descriptor is not None
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        assert os.read(descriptor, 5) == b"held\n"
+        assert runtime._gpu_lease_is_live(path) is True
+    finally:
+        owner.release()
+
+    assert path.read_text(encoding="ascii") == "free\n"
+
+
+@pytest.mark.parametrize("stale_state", [b"held\n", b"99999999\n"])
+def test_stale_or_legacy_gpu_state_is_probed_and_normalized_free(
+    tmp_path: Path,
+    stale_state: bytes,
+) -> None:
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    path = tmp_path / "gpu-0.lock"
+    path.write_bytes(stale_state)
+
+    assert runtime._gpu_lease_is_live(path) is False
+    assert path.read_text(encoding="ascii") == "free\n"
 
 
 def test_kernel_lock_contends_across_threads(tmp_path: Path) -> None:
@@ -1411,7 +1468,32 @@ def test_lock_metadata_failure_releases_kernel_ownership(tmp_path: Path) -> None
     with pytest.raises(OSError, match="injected metadata failure"):
         ExclusiveFileLock(path, metadata_writer=fail_metadata).acquire()
 
+    assert path.read_bytes() == b"free\n"
     with ExclusiveFileLock(path):
+        pass
+
+
+def test_release_state_failure_still_releases_kernel_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    import promptcontrollab.prompt_control_pilot_runtime as runtime
+
+    path = tmp_path / "release-metadata.lock"
+    owner = runtime.ExclusiveFileLock(path).acquire()
+    real_fsync = os.fsync
+
+    def fail_fsync(_descriptor: int) -> None:
+        raise OSError("injected release-state fsync failure")
+
+    monkeypatch.setattr(os, "fsync", fail_fsync)
+    with pytest.raises(OSError, match="release-state fsync"):
+        owner.release()
+
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    with runtime.ExclusiveFileLock(path):
         pass
 
 
@@ -1421,8 +1503,12 @@ def test_runtime_locking_has_no_pid_reclamation_or_process_signal() -> None:
     import promptcontrollab.prompt_control_pilot_runtime as runtime
 
     source = inspect.getsource(runtime)
+    lock_source = inspect.getsource(runtime.ExclusiveFileLock) + inspect.getsource(
+        runtime._write_lock_state
+    )
     assert "_stale_lock_owner" not in source
     assert "os.kill" not in source
+    assert "os.getpid" not in lock_source
 
 
 def test_budget_and_retry_are_frozen() -> None:

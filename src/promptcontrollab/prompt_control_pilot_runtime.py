@@ -149,10 +149,12 @@ class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
         path: Path,
         *,
         metadata_writer: Callable[[int], None] | None = None,
+        write_state_on_acquire: bool = True,
     ) -> None:
         self.path = path
         self._descriptor: int | None = None
-        self._metadata_writer = metadata_writer or _write_lock_metadata
+        self._metadata_writer = metadata_writer
+        self._write_state_on_acquire = write_state_on_acquire
 
     def acquire(self) -> ExclusiveFileLock:
         if self._descriptor is not None:
@@ -168,7 +170,11 @@ class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
             _ensure_lock_byte(descriptor)
             _acquire_kernel_lock(descriptor, self.path)
             locked = True
-            self._metadata_writer(descriptor)
+            if self._write_state_on_acquire:
+                if self._metadata_writer is None:
+                    _write_lock_state(descriptor, b"held\n")
+                else:
+                    self._metadata_writer(descriptor)
         except BaseException:
             if locked:
                 with suppress(OSError):
@@ -185,9 +191,12 @@ class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
         descriptor = self._descriptor
         self._descriptor = None
         try:
-            _release_kernel_lock(descriptor)
+            _write_lock_state(descriptor, b"free\n")
         finally:
-            os.close(descriptor)
+            try:
+                _release_kernel_lock(descriptor)
+            finally:
+                os.close(descriptor)
 
     def __enter__(self) -> ExclusiveFileLock:
         return self.acquire()
@@ -204,9 +213,7 @@ class ExclusiveFileLock(AbstractContextManager["ExclusiveFileLock"]):
 def _ensure_lock_byte(descriptor: int) -> None:
     if os.fstat(descriptor).st_size > 0:
         return
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    os.write(descriptor, b"\0")
-    os.fsync(descriptor)
+    _write_lock_state(descriptor, b"free\n")
 
 
 def _acquire_kernel_lock(descriptor: int, path: Path) -> None:
@@ -232,11 +239,12 @@ def _release_kernel_lock(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
-def _write_lock_metadata(descriptor: int) -> None:
-    metadata = str(os.getpid()).encode("ascii")
+def _write_lock_state(descriptor: int, state: bytes) -> None:
     os.lseek(descriptor, 0, os.SEEK_SET)
-    os.write(descriptor, metadata)
-    os.ftruncate(descriptor, len(metadata))
+    written = os.write(descriptor, state)
+    if written != len(state):
+        raise OSError("lock-state metadata write was incomplete")
+    os.ftruncate(descriptor, len(state))
     os.fsync(descriptor)
 
 
@@ -938,14 +946,26 @@ def acquire_shared_gpu_lease(
 
 
 def _gpu_lease_is_live(path: Path) -> bool:
-    """Probe a lease atomically so a stale file is never mistaken for a live owner."""
+    """Use semantic state to avoid transient probes of known-free GPU locks."""
 
-    probe = ExclusiveFileLock(path)
+    try:
+        state = path.read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        state = None
+    if state in {b"free", b"free\n"}:
+        return False
+
+    probe = ExclusiveFileLock(path, write_state_on_acquire=False)
     try:
         probe.acquire()
-    except RuntimeError:
+    except (OSError, RuntimeError):
         return True
-    probe.release()
+    try:
+        probe.release()
+    except OSError:
+        return True
     return False
 
 
