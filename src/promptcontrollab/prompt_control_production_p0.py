@@ -8,6 +8,7 @@ readout and intervention semantics required by the v3 production protocol.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -133,6 +134,45 @@ def _validate_pointwise_linear_head(head: Any) -> Any:
     ):
         raise ValueError("production output head bias does not match its vocabulary dimension")
     return head
+
+
+def _validate_production_bf16_contract(whitebox: WhiteBoxAdapter) -> None:
+    """Require one unquantized BF16 parameter set without trusting ``model.dtype``."""
+
+    torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+    try:
+        named_parameters = whitebox.model.named_parameters(
+            recurse=True,
+            remove_duplicate=False,
+        )
+    except TypeError:  # pragma: no cover - torch>=2.1 has remove_duplicate
+        named_parameters = whitebox.model.named_parameters(recurse=True)
+    seen_parameters: set[int] = set()
+    parameter_count = 0
+    for name, parameter in named_parameters:
+        identity = id(parameter)
+        if identity in seen_parameters:
+            continue
+        seen_parameters.add(identity)
+        parameter_count += 1
+        if not torch.is_floating_point(parameter):
+            raise ValueError(
+                "production model must be unquantized; "
+                f"parameter {name!r} has non-floating dtype {parameter.dtype}"
+            )
+        if parameter.dtype is not torch.bfloat16:
+            raise ValueError(
+                "production model floating weights must all use BF16; "
+                f"parameter {name!r} uses {parameter.dtype}"
+            )
+    if parameter_count == 0:
+        raise ValueError("production model exposes no parameters to validate as BF16")
+    for name, weight in (
+        ("input embeddings", whitebox.input_embeddings.weight),
+        ("output head", whitebox.lm_head.weight),
+    ):
+        if not torch.is_floating_point(weight) or weight.dtype is not torch.bfloat16:
+            raise ValueError(f"production {name} weight must be unquantized BF16")
 
 
 def _validate_projection_inputs(
@@ -325,6 +365,7 @@ class ProductionP0Adapter:
         if qwen_gradient_checkpointing and whitebox.model_id != QWEN_MODEL_ID:
             raise ValueError("production gradient checkpointing is only defined for Qwen3.5")
         _validate_pointwise_linear_head(whitebox.lm_head)
+        _validate_production_bf16_contract(whitebox)
         self.whitebox = whitebox
         self.projection_chunk_size = int(projection_chunk_size)
         self.qwen_gradient_checkpointing = bool(qwen_gradient_checkpointing)
@@ -334,19 +375,62 @@ class ProductionP0Adapter:
         if not self.qwen_gradient_checkpointing:
             yield
             return
-        target = self.whitebox._backbone
-        enable = getattr(target, "gradient_checkpointing_enable", None)
-        disable = getattr(target, "gradient_checkpointing_disable", None)
-        if not callable(enable) or not callable(disable):
+        target = None
+        for candidate in (self.whitebox.model, self.whitebox._backbone):
+            if callable(getattr(candidate, "gradient_checkpointing_enable", None)) and callable(
+                getattr(candidate, "gradient_checkpointing_disable", None)
+            ):
+                target = candidate
+                break
+        if target is None:
             raise ValueError("Qwen text backbone does not expose gradient checkpoint controls")
-        already_enabled = bool(getattr(target, "gradient_checkpointing", False))
-        if not already_enabled:
-            enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        enable = target.gradient_checkpointing_enable
+        disable = target.gradient_checkpointing_disable
+        managed_modules = tuple(target.modules())
+        backbone_module_ids = {id(module) for module in self.whitebox._backbone.modules()}
+        missing = object()
+        training_snapshot = {id(module): bool(module.training) for module in managed_modules}
+        flag_snapshot = {
+            id(module): getattr(module, "gradient_checkpointing", missing)
+            for module in managed_modules
+        }
+        already_enabled = any(
+            value is not missing and bool(value) for value in flag_snapshot.values()
+        )
+        enable_attempted = False
         try:
+            if not already_enabled:
+                enable_attempted = True
+                enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            checkpoint_modules = tuple(
+                module
+                for module in managed_modules
+                if id(module) in backbone_module_ids
+                and getattr(module, "gradient_checkpointing", False) is True
+            )
+            if not checkpoint_modules or any(
+                not callable(getattr(module, "_gradient_checkpointing_func", None))
+                for module in checkpoint_modules
+            ):
+                raise ValueError(
+                    "Qwen checkpoint contract did not expose an active checkpoint callable"
+                )
+            for module in checkpoint_modules:
+                module.training = True
             yield
         finally:
-            if not already_enabled:
-                disable()
+            try:
+                if enable_attempted:
+                    disable()
+            finally:
+                for module in managed_modules:
+                    module.training = training_snapshot[id(module)]
+                    original_flag = flag_snapshot[id(module)]
+                    if original_flag is missing:
+                        if hasattr(module, "gradient_checkpointing"):
+                            delattr(module, "gradient_checkpointing")
+                    else:
+                        module.gradient_checkpointing = original_flag
 
     def forward(
         self,
@@ -376,11 +460,14 @@ class ProductionP0Adapter:
         compute_gradients: bool,
     ) -> ProductionForwardResult:
         torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+        _validate_production_bf16_contract(self.whitebox)
         hidden_size = int(self.whitebox.input_embeddings.weight.shape[1])
         if getattr(soft_prompt, "ndim", None) != 2 or int(soft_prompt.shape[1]) != hidden_size:
             raise ValueError("soft prompt must have shape [prompt_length, hidden_size]")
         if not torch.isfinite(soft_prompt).all():
             raise ValueError("soft prompt contains non-finite values")
+        if soft_prompt.dtype is not torch.float32:
+            raise ValueError("production soft prompt must use FP32")
         if intervention is not None and intervention.path not in {"direct", "propagated"}:
             raise ValueError("production intervention path is unsupported")
 
@@ -469,10 +556,38 @@ class ProductionP0Adapter:
                     use_cache=False,
                     return_dict=True,
                 )
+                return self._finish_forward(
+                    torch,
+                    outputs=outputs,
+                    batch=batch,
+                    prompt_length=prompt_length,
+                    device=device,
+                    readout=readout,
+                    intervention=intervention,
+                    compute_gradients=compute_gradients,
+                    prompt_variable=prompt_variable,
+                    first_layer=first_layer,
+                    summaries=summaries,
+                )
         finally:
             for handle in reversed(handles):
                 handle.remove()
 
+    def _finish_forward(
+        self,
+        torch: Any,
+        *,
+        outputs: Any,
+        batch: SupervisedBatch,
+        prompt_length: int,
+        device: Any,
+        readout: ReadoutSpec,
+        intervention: ExactTensorIntervention | None,
+        compute_gradients: bool,
+        prompt_variable: Any,
+        first_layer: dict[str, Any],
+        summaries: dict[int, LayerStateSummary],
+    ) -> ProductionForwardResult:
         if len(summaries) != len(self.whitebox.layer_handles):
             raise ValueError("selective layer hooks did not observe every named layer")
         if any(not summary.finite for summary in summaries.values()):
@@ -498,7 +613,7 @@ class ProductionP0Adapter:
             dtype=torch.long,
         )
         indices = torch.tensor(scored_positions, dtype=torch.long, device=device)
-        readout_states = last_hidden[0].index_select(0, indices)
+        readout_states = last_hidden[0].index_select(0, indices).to(dtype=torch.float32)
         if (
             intervention is not None
             and intervention.path == "direct"
@@ -864,12 +979,60 @@ def select_minimum_common_scale(
 ) -> float:
     """Select the smallest frozen scale with 32/32 passes on every task."""
 
-    if not required_tasks or len(set(required_tasks)) != len(required_tasks):
-        raise ValueError("required P0 tasks must be a non-empty unique tuple")
+    def canonical_task(value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("required production P0 tasks must be exactly ECQA and MATH-500")
+        collapsed = value.strip().upper().replace("_", "").replace("-", "")
+        mapping = {"ECQA": "ECQA", "MATH500": "MATH-500"}
+        canonical = mapping.get(collapsed)
+        if canonical is None:
+            raise ValueError("required production P0 tasks must be exactly ECQA and MATH-500")
+        return canonical
+
+    canonical_required = tuple(canonical_task(task) for task in required_tasks)
+    if len(canonical_required) != 2 or set(canonical_required) != {"ECQA", "MATH-500"}:
+        raise ValueError("required production P0 tasks must be exactly ECQA and MATH-500")
+    if set(outcomes) != set(PRODUCTION_P0_SCALE_GRID):
+        raise ValueError("frozen production P0 outcomes must contain the complete four-scale grid")
+
+    validated: dict[float, dict[str, tuple[int, int]]] = {}
     for scale in PRODUCTION_P0_SCALE_GRID:
-        task_outcomes = outcomes.get(scale)
-        if task_outcomes is None:
-            continue
-        if all(task_outcomes.get(task) == (32, 32) for task in required_tasks):
+        task_outcomes = outcomes[scale]
+        if not isinstance(task_outcomes, Mapping):
+            raise ValueError("frozen production P0 task outcomes must be a mapping")
+        canonical_outcomes: dict[str, tuple[int, int]] = {}
+        for task, raw_counts in task_outcomes.items():
+            try:
+                canonical = canonical_task(task)
+            except ValueError as exc:
+                raise ValueError(
+                    "frozen production P0 outcomes contain an unknown task"
+                ) from exc
+            if canonical in canonical_outcomes:
+                raise ValueError("frozen production P0 outcomes contain duplicate task aliases")
+            if not isinstance(raw_counts, tuple) or len(raw_counts) != 2:
+                raise ValueError("frozen production P0 outcome counts must be integer pairs")
+            passed, total = raw_counts
+            if (
+                isinstance(passed, bool)
+                or isinstance(total, bool)
+                or not isinstance(passed, int)
+                or not isinstance(total, int)
+                or total != 32
+                or passed < 0
+                or passed > total
+            ):
+                raise ValueError(
+                    "frozen production P0 outcome counts must satisfy 0 <= passed <= 32"
+                )
+            canonical_outcomes[canonical] = (passed, total)
+        if set(canonical_outcomes) != {"ECQA", "MATH-500"}:
+            raise ValueError(
+                "frozen production P0 outcomes must contain exactly ECQA and MATH-500"
+            )
+        validated[scale] = canonical_outcomes
+
+    for scale in PRODUCTION_P0_SCALE_GRID:
+        if all(validated[scale][task] == (32, 32) for task in canonical_required):
             return scale
     raise ValueError("no common production P0 scale passed every required task at 32/32")

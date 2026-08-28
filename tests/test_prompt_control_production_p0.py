@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,7 @@ from promptcontrollab.prompt_control_production_p0 import (
 )
 
 torch = pytest.importorskip("torch")
+checkpoint_module = importlib.import_module("torch.utils.checkpoint")
 
 
 class TinyTokenizer:
@@ -39,8 +41,13 @@ class TinyLayer(torch.nn.Module):  # type: ignore[name-defined,misc]
         self.linear = torch.nn.Linear(hidden_size, hidden_size, bias=False)
         with torch.no_grad():
             self.linear.weight.copy_(torch.eye(hidden_size))
+        self.dropout = torch.nn.Dropout(p=0.5)
+        self.forward_count = 0
+        self.training_observations: list[tuple[bool, bool]] = []
 
     def forward(self, hidden: Any, **_: Any) -> Any:
+        self.forward_count += 1
+        self.training_observations.append((self.training, self.dropout.training))
         positions = torch.arange(
             1,
             hidden.shape[1] + 1,
@@ -62,10 +69,16 @@ class GraniteModel(torch.nn.Module):  # type: ignore[name-defined,misc]
         self.gradient_checkpointing = False
         self.checkpoint_enable_calls = 0
         self.checkpoint_disable_calls = 0
+        self._gradient_checkpointing_func: Any | None = None
 
     def gradient_checkpointing_enable(self, **_: Any) -> None:
         self.checkpoint_enable_calls += 1
         self.gradient_checkpointing = True
+        self._gradient_checkpointing_func = lambda function, *args: checkpoint_module.checkpoint(
+            function,
+            *args,
+            use_reentrant=False,
+        )
 
     def gradient_checkpointing_disable(self) -> None:
         self.checkpoint_disable_calls += 1
@@ -87,7 +100,12 @@ class GraniteModel(torch.nn.Module):  # type: ignore[name-defined,misc]
         hidden = inputs_embeds
         states = [hidden]
         for layer in self.layers:
-            hidden = layer(hidden)
+            if self.gradient_checkpointing and self.training:
+                if not callable(self._gradient_checkpointing_func):
+                    raise AssertionError("checkpoint callable is unavailable")
+                hidden = self._gradient_checkpointing_func(layer, hidden)
+            else:
+                hidden = layer(hidden)
             states.append(hidden)
         return SimpleNamespace(
             last_hidden_state=hidden,
@@ -161,7 +179,8 @@ def _production_adapter(
     checkpointing: bool = False,
 ) -> tuple[ProductionP0Adapter, Any, Any]:
     torch.manual_seed(82)
-    model = Qwen3_5ForCausalLM() if qwen else GraniteForCausalLM()
+    model: Any = Qwen3_5ForCausalLM() if qwen else GraniteForCausalLM()
+    model.to(dtype=torch.bfloat16)
     model_id = QWEN_MODEL_ID if qwen else GRANITE_MODEL_ID
     whitebox = create_whitebox_adapter(model_id, model, TinyTokenizer())
     prompt = whitebox.initialize_soft_prompt(prompt_length=2, seed=2101)
@@ -253,6 +272,8 @@ def test_gold_prediction_positions_and_target_ids_are_exactly_aligned() -> None:
     assert result.first_layer_state.shape == (1, 11, 7)
     assert result.first_layer_gradient.shape == (1, 11, 7)
     assert result.prompt_gradient.dtype is torch.float32
+    assert result.final_readout_states.dtype is torch.float32
+    assert result.readout_state_gradients.dtype is torch.float32
     assert result.prompt_gradient.abs().sum().item() > 0
     assert len(result.layer_summaries) == 3
     assert all(summary.finite for summary in result.layer_summaries)
@@ -385,18 +406,87 @@ def test_required_task_p0_is_32_of_32_or_not_passed() -> None:
 def test_minimum_scale_must_pass_both_tasks_at_32_of_32() -> None:
     assert PRODUCTION_P0_SCALE_GRID == (0.0025, 0.005, 0.01, 0.02)
     outcomes = {
-        0.0025: {"ecqa": (32, 32), "math500": (31, 32)},
-        0.005: {"ecqa": (32, 32), "math500": (32, 32)},
-        0.01: {"ecqa": (32, 32), "math500": (32, 32)},
-        0.02: {"ecqa": (32, 32), "math500": (32, 32)},
+        0.0025: {"ECQA": (32, 32), "MATH-500": (31, 32)},
+        0.005: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+        0.01: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+        0.02: {"ECQA": (32, 32), "MATH-500": (32, 32)},
     }
 
-    assert select_minimum_common_scale(outcomes, required_tasks=("ecqa", "math500")) == 0.005
+    assert (
+        select_minimum_common_scale(outcomes, required_tasks=("ECQA", "MATH-500"))
+        == 0.005
+    )
     with pytest.raises(ValueError, match="no common production P0 scale"):
         select_minimum_common_scale(
-            {scale: {"ecqa": (32, 32), "math500": (31, 32)} for scale in outcomes},
-            required_tasks=("ecqa", "math500"),
+            {
+                scale: {"ECQA": (32, 32), "MATH-500": (31, 32)}
+                for scale in outcomes
+            },
+            required_tasks=("ECQA", "MATH-500"),
         )
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        {
+            0.005: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+            0.01: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+            0.02: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+        },
+        {
+            scale: {"ECQA": (32, 32)}
+            for scale in PRODUCTION_P0_SCALE_GRID
+        },
+        {
+            scale: {
+                "ECQA": (32, 32),
+                "MATH-500": (32, 32),
+                "unknown": (32, 32),
+            }
+            for scale in PRODUCTION_P0_SCALE_GRID
+        },
+        {
+            **{
+                scale: {"ECQA": (32, 32), "MATH-500": (32, 32)}
+                for scale in PRODUCTION_P0_SCALE_GRID
+            },
+            0.03: {"ECQA": (32, 32), "MATH-500": (32, 32)},
+        },
+        {
+            scale: {"ECQA": (True, 32), "MATH-500": (32, 32)}
+            for scale in PRODUCTION_P0_SCALE_GRID
+        },
+    ],
+)
+def test_scale_selection_rejects_incomplete_extra_or_malformed_protocol(
+    outcomes: dict[float, dict[str, tuple[int, int]]],
+) -> None:
+    with pytest.raises(ValueError, match="frozen production P0"):
+        select_minimum_common_scale(outcomes, required_tasks=("ECQA", "MATH-500"))
+
+
+def test_scale_selection_rejects_missing_or_unknown_required_task() -> None:
+    outcomes = {
+        scale: {"ECQA": (32, 32), "MATH-500": (32, 32)}
+        for scale in PRODUCTION_P0_SCALE_GRID
+    }
+
+    with pytest.raises(ValueError, match="exactly ECQA and MATH-500"):
+        select_minimum_common_scale(outcomes, required_tasks=("ECQA",))
+    with pytest.raises(ValueError, match="exactly ECQA and MATH-500"):
+        select_minimum_common_scale(outcomes, required_tasks=("ECQA", "other"))
+
+
+def test_scale_selection_rejects_non_mapping_task_outcomes() -> None:
+    outcomes: Any = {
+        scale: {"ECQA": (32, 32), "MATH-500": (32, 32)}
+        for scale in PRODUCTION_P0_SCALE_GRID
+    }
+    outcomes[0.0025] = []
+
+    with pytest.raises(ValueError, match="frozen production P0"):
+        select_minimum_common_scale(outcomes, required_tasks=("ECQA", "MATH-500"))
 
 
 def test_choice_readout_is_exact_fp32_gold_vs_contrasts() -> None:
@@ -430,8 +520,102 @@ def test_qwen_uses_selective_hooks_and_scoped_gradient_checkpointing() -> None:
     assert model.model.checkpoint_enable_calls == 1
     assert model.model.checkpoint_disable_calls == 1
     assert model.model.gradient_checkpointing is False
+    assert model.model.training is False
     assert len(result.layer_summaries) == 4
+    assert any(layer.forward_count > 1 for layer in model.model.layers)
+    assert all(
+        observation == (False, False)
+        for layer in model.model.layers
+        for observation in layer.training_observations
+    )
     assert all(len(layer._forward_hooks) == 0 for layer in model.model.layers)
+
+
+def test_qwen_checkpoint_scope_restores_flags_and_eval_state_after_exception() -> None:
+    production, model, prompt = _production_adapter(qwen=True, checkpointing=True)
+    with torch.no_grad():
+        model.lm_head.weight[0, 0] = float("nan")
+
+    with pytest.raises(ValueError, match="non-finite logits"):
+        production.forward(
+            _batch(),
+            prompt,
+            readout=ReadoutSpec.gold_log_likelihood(),
+        )
+
+    assert model.model.gradient_checkpointing is False
+    assert model.model.training is False
+    assert all(layer.training is False for layer in model.model.layers)
+    assert all(layer.dropout.training is False for layer in model.model.layers)
+    assert all(len(layer._forward_hooks) == 0 for layer in model.model.layers)
+
+
+def test_qwen_checkpointing_fails_closed_without_hf_checkpoint_callable() -> None:
+    production, model, prompt = _production_adapter(qwen=True, checkpointing=True)
+
+    def incomplete_enable(**_: Any) -> None:
+        model.model.gradient_checkpointing = True
+        model.model._gradient_checkpointing_func = None
+
+    model.model.gradient_checkpointing_enable = incomplete_enable
+    with pytest.raises(ValueError, match="checkpoint contract"):
+        production.forward(
+            _batch(),
+            prompt,
+            readout=ReadoutSpec.gold_log_likelihood(),
+        )
+    assert model.model.gradient_checkpointing is False
+    assert model.model.training is False
+
+
+def test_production_requires_bf16_weights_but_keeps_prompt_fp32() -> None:
+    fp32_model = GraniteForCausalLM()
+    fp32_whitebox = create_whitebox_adapter(GRANITE_MODEL_ID, fp32_model, TinyTokenizer())
+    with pytest.raises(ValueError, match="BF16"):
+        ProductionP0Adapter(fp32_whitebox)
+
+    mixed_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    mixed_model.model.layers[0].linear.weight.data = (
+        mixed_model.model.layers[0].linear.weight.data.float()
+    )
+    mixed_whitebox = create_whitebox_adapter(GRANITE_MODEL_ID, mixed_model, TinyTokenizer())
+    with pytest.raises(ValueError, match="BF16"):
+        ProductionP0Adapter(mixed_whitebox)
+
+    quantized_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    quantized_model.model.register_parameter(
+        "quantized_weight",
+        torch.nn.Parameter(torch.ones(2, dtype=torch.int8), requires_grad=False),
+    )
+    quantized_whitebox = create_whitebox_adapter(
+        GRANITE_MODEL_ID,
+        quantized_model,
+        TinyTokenizer(),
+    )
+    with pytest.raises(ValueError, match="unquantized"):
+        ProductionP0Adapter(quantized_whitebox)
+
+    production, _model, prompt = _production_adapter()
+    with pytest.raises(ValueError, match="soft prompt must use FP32"):
+        production.forward(
+            _batch(),
+            prompt.to(dtype=torch.bfloat16),
+            readout=ReadoutSpec.gold_log_likelihood(),
+        )
+
+
+def test_production_rechecks_bf16_contract_before_every_forward() -> None:
+    production, model, prompt = _production_adapter()
+    model.model.layers[-1].linear.weight.data = (
+        model.model.layers[-1].linear.weight.data.float()
+    )
+
+    with pytest.raises(ValueError, match="BF16"):
+        production.forward(
+            _batch(),
+            prompt,
+            readout=ReadoutSpec.gold_log_likelihood(),
+        )
 
 
 def test_production_forward_does_not_change_legacy_whitebox_behavior() -> None:
