@@ -327,12 +327,10 @@ def execute_production_training_worker(
         "completed_runs": completed_runs,
         "expanded_cells": expanded_cells,
         "eligible_pair_count": {
-            task_id: len(summary.eligible_pair_ids)
-            for task_id, summary in pair_summaries.items()
+            task_id: len(summary.eligible_pair_ids) for task_id, summary in pair_summaries.items()
         },
         "full_pair_ids": {
-            task_id: list(summary.full_pair_ids)
-            for task_id, summary in pair_summaries.items()
+            task_id: list(summary.full_pair_ids) for task_id, summary in pair_summaries.items()
         },
     }
     store.update_status(
@@ -350,6 +348,113 @@ def execute_production_training_worker(
         reason="training_and_tost_complete_analysis_not_started",
         completed_runs=completed_runs,
         expanded_cells=tuple(expanded_cells),
+    )
+
+
+def execute_production_confirmation_training_worker(
+    spec: ProductionTrainingSpec,
+    *,
+    model_id: str,
+    evidence_dir: Path,
+    dependencies: ProductionTrainingDependencies,
+) -> ProductionTrainingWorkerResult:
+    """Expand both required task cells to the frozen sixteen-seed budget."""
+
+    _validate_spec(spec, model_id)
+    store = ProductionEvidenceStore.open(evidence_dir)
+    _validate_worker_protocol(store, model_id=model_id)
+    existing = store.read_status()
+    if (
+        existing["phase"] == "CONFIRMATION_TRAINING_COMPLETE"
+        and existing["lifecycle_status"] == "COMPLETE"
+    ):
+        return _confirmation_training_result_from_status(model_id, existing)
+    if existing["phase"] not in {"REPAIR_COMPLETE", "CONFIRMATION_TRAINING"}:
+        raise ValueError("confirmation training requires terminal first-stage repair")
+    store.update_status(
+        lifecycle_status="RUNNING",
+        scientific_status="INCONCLUSIVE",
+        reason="confirmation_training_running",
+        phase="CONFIRMATION_TRAINING",
+    )
+    try:
+        with dependencies.model_session(model_id) as session:
+            for task_id in _TASK_IDS:
+                item_ids = session.item_ids(task_id)
+                if len(item_ids) != 500 or len(set(item_ids)) != 500:
+                    raise ValueError("confirmation training requires exactly 500 analysis items")
+                runs = tuple(
+                    _ensure_run(
+                        store,
+                        session,
+                        dependencies,
+                        model_id=model_id,
+                        task_id=task_id,
+                        seed=seed,
+                        item_ids=item_ids,
+                    )
+                    for seed in EXPANDED_SEEDS
+                )
+                summary = session.select_pairs(task_id, runs)
+                _validate_pair_summary(summary, expected_seed_count=16)
+                _record_pair_summary(
+                    store,
+                    model_id=model_id,
+                    task_id=task_id,
+                    summary=summary,
+                )
+    except (ProductionPreemptedError, ExternalGpuJob) as exc:
+        return _finish_confirmation_training_failure(
+            store,
+            model_id=model_id,
+            lifecycle_status="PREEMPTED",
+            scientific_status="INCONCLUSIVE",
+            failure_kind="resource",
+            reason=_semantic_reason(exc),
+        )
+    except ValueError as exc:
+        return _finish_confirmation_training_failure(
+            store,
+            model_id=model_id,
+            lifecycle_status="FAILED",
+            scientific_status="INVALID",
+            failure_kind="evidence",
+            reason=_semantic_reason(exc),
+        )
+    except (ImportError, OSError, RuntimeError) as exc:
+        kind: Literal["resource", "environment"] = (
+            "resource" if _looks_like_resource_failure(exc) else "environment"
+        )
+        return _finish_confirmation_training_failure(
+            store,
+            model_id=model_id,
+            lifecycle_status="FAILED",
+            scientific_status="INCONCLUSIVE",
+            failure_kind=kind,
+            reason=_semantic_reason(exc),
+        )
+    completed_runs = _completed_run_count(store, model_id=model_id)
+    if completed_runs != 32:
+        raise ValueError("confirmation training did not complete sixteen seeds per task")
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="confirmation_training_complete_expanded_repair_not_started",
+        phase="CONFIRMATION_TRAINING_COMPLETE",
+        progress={"completed_runs": completed_runs},
+        summary={
+            "failure_kind": "none",
+            "completed_runs": completed_runs,
+            "expanded_cells": list(_TASK_IDS),
+        },
+    )
+    return ProductionTrainingWorkerResult(
+        model_id=model_id,
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="confirmation_training_complete_expanded_repair_not_started",
+        completed_runs=completed_runs,
+        expanded_cells=_TASK_IDS,
     )
 
 
@@ -574,9 +679,7 @@ class _DefaultTrainingSession:
             self.manifests[_internal_task(task_id)].generation.max_new_tokens,
         )
         behavior = score_behavior(_internal_task(task_id), generated, item.canonical_answer)
-        states = (
-            result.final_readout_states.detach().to(dtype=torch.float32).cpu().numpy().copy()
-        )
+        states = result.final_readout_states.detach().to(dtype=torch.float32).cpu().numpy().copy()
         return ProductionItemMeasurement(
             item_id=item.item_id,
             token_normalized_loss=result.loss,
@@ -778,6 +881,56 @@ def _finish_training_failure(
         completed_runs=completed,
         expanded_cells=tuple(expanded_cells),
         failure_kind=failure_kind,
+    )
+
+
+def _finish_confirmation_training_failure(
+    store: ProductionEvidenceStore,
+    *,
+    model_id: str,
+    lifecycle_status: Literal["PREEMPTED", "FAILED"],
+    scientific_status: Literal["INVALID", "INCONCLUSIVE"],
+    failure_kind: Literal["resource", "environment", "evidence"],
+    reason: str,
+) -> ProductionTrainingWorkerResult:
+    completed = _completed_run_count(store, model_id=model_id)
+    store.update_status(
+        lifecycle_status=lifecycle_status,
+        scientific_status=scientific_status,
+        reason=reason,
+        phase="CONFIRMATION_TRAINING",
+        progress={"completed_runs": completed},
+        summary={"failure_kind": failure_kind, "expanded_cells": list(_TASK_IDS)},
+    )
+    return ProductionTrainingWorkerResult(
+        model_id=model_id,
+        lifecycle_status=lifecycle_status,
+        scientific_status=scientific_status,
+        reason=reason,
+        completed_runs=completed,
+        expanded_cells=_TASK_IDS,
+        failure_kind=failure_kind,
+    )
+
+
+def _confirmation_training_result_from_status(
+    model_id: str,
+    status: Mapping[str, object],
+) -> ProductionTrainingWorkerResult:
+    summary = status.get("summary")
+    if not isinstance(summary, Mapping):
+        raise ValueError("completed confirmation training status lacks a summary")
+    completed = summary.get("completed_runs")
+    expanded = summary.get("expanded_cells")
+    if completed != 32 or expanded != list(_TASK_IDS):
+        raise ValueError("completed confirmation training summary is invalid")
+    return ProductionTrainingWorkerResult(
+        model_id=model_id,
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason=str(status["reason"]),
+        completed_runs=32,
+        expanded_cells=_TASK_IDS,
     )
 
 

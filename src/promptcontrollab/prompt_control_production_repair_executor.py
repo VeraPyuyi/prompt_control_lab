@@ -8,7 +8,7 @@ import os
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
@@ -149,25 +149,48 @@ def execute_production_repair_worker(
     model_id: str,
     evidence_dir: Path,
     dependencies: ProductionRepairDependencies,
+    repair_streams: tuple[int, ...] = STAGE_REPAIR_STREAMS,
 ) -> ProductionRepairWorkerResult:
     """Run both first-stage repair cells after analysis reaches a terminal state."""
 
     _validate_repair_spec(spec, model_id)
+    if repair_streams not in {STAGE_REPAIR_STREAMS, EXPANDED_REPAIR_STREAMS}:
+        raise ValueError("production repair worker stream budget is invalid")
+    confirmation = repair_streams == EXPANDED_REPAIR_STREAMS
+    target_phase = "CONFIRMATION_REPAIR_COMPLETE" if confirmation else "REPAIR_COMPLETE"
+    running_phase = "CONFIRMATION_REPAIR" if confirmation else "REPAIR"
+    required_phase = "CONFIRMATION_TRAINING_COMPLETE" if confirmation else "ANALYSIS_COMPLETE"
+    completion_reason = (
+        "confirmation_repair_complete_final_aggregation_pending"
+        if confirmation
+        else "first_stage_repair_complete_confirmation_not_decided"
+    )
     store = ProductionEvidenceStore.open(evidence_dir)
     status = store.read_status()
-    if status["phase"] == "REPAIR_COMPLETE" and status["lifecycle_status"] == "COMPLETE":
-        return _repair_worker_result_from_store(store, model_id)
-    if status["phase"] not in {"ANALYSIS_COMPLETE", "REPAIR"}:
+    if status["phase"] == target_phase and status["lifecycle_status"] == "COMPLETE":
+        return _repair_worker_result_from_store(
+            store,
+            model_id,
+            repair_streams=repair_streams,
+        )
+    if status["phase"] not in {required_phase, running_phase}:
         raise ValueError("production repair requires terminal analysis evidence")
     store.update_status(
         lifecycle_status="RUNNING",
         scientific_status="INCONCLUSIVE",
-        reason="production_repair_running",
-        phase="REPAIR",
+        reason=(
+            "production_confirmation_repair_running"
+            if confirmation
+            else "production_repair_running"
+        ),
+        phase=running_phase,
     )
     results: list[ProductionRepairCellResult] = []
     try:
-        cells = dependencies.load_cells(model_id)
+        cells = tuple(
+            replace(cell, repair_streams=repair_streams)
+            for cell in dependencies.load_cells(model_id)
+        )
         if tuple(cell.task_id for cell in cells) != _TASK_IDS:
             raise ValueError("production repair must load both frozen task cells")
         with dependencies.model_session(model_id) as backend:
@@ -182,8 +205,12 @@ def execute_production_repair_worker(
                 store.update_status(
                     lifecycle_status="RUNNING",
                     scientific_status="INCONCLUSIVE",
-                    reason="production_repair_running",
-                    phase="REPAIR",
+                    reason=(
+                        "production_confirmation_repair_running"
+                        if confirmation
+                        else "production_repair_running"
+                    ),
+                    phase=running_phase,
                     progress={
                         "completed_cells": len(results),
                         "expected_cells": 2,
@@ -199,6 +226,7 @@ def execute_production_repair_worker(
             reason=_semantic_reason(exc),
             failure_kind="resource",
             cells=results,
+            phase=running_phase,
         )
     except ValueError as exc:
         return _finish_repair_worker(
@@ -209,6 +237,7 @@ def execute_production_repair_worker(
             reason=_semantic_reason(exc),
             failure_kind="evidence",
             cells=results,
+            phase=running_phase,
         )
     except (ImportError, OSError, RuntimeError) as exc:
         kind: Literal["resource", "environment"] = (
@@ -222,14 +251,15 @@ def execute_production_repair_worker(
             reason=_semantic_reason(exc),
             failure_kind=kind,
             cells=results,
+            phase=running_phase,
         )
     if len(results) != 2:
         raise ValueError("production repair did not finish both task cells")
     store.update_status(
         lifecycle_status="COMPLETE",
         scientific_status="INCONCLUSIVE",
-        reason="first_stage_repair_complete_confirmation_not_decided",
-        phase="REPAIR_COMPLETE",
+        reason=completion_reason,
+        phase=target_phase,
         progress={"completed_cells": 2, "expected_cells": 2},
         summary={"failure_kind": "none", "cells": [asdict(result) for result in results]},
     )
@@ -237,7 +267,7 @@ def execute_production_repair_worker(
         model_id=model_id,
         lifecycle_status="COMPLETE",
         scientific_status="INCONCLUSIVE",
-        reason="first_stage_repair_complete_confirmation_not_decided",
+        reason=completion_reason,
         cells=tuple(results),
     )
 
@@ -302,9 +332,10 @@ def _record_repair_terminal(
     *,
     repair: ProductionRepairResult | None,
 ) -> ProductionRepairCellResult:
+    terminal_stage = _repair_terminal_stage(cell.repair_streams)
     payload: dict[str, object] = {
         "schema": _REPAIR_CELL_SCHEMA,
-        "stage": "REPAIR_CELL_TERMINAL",
+        "stage": terminal_stage,
         "model_id": result.model_id,
         "task_id": result.task_id,
         "decision": result.decision,
@@ -341,7 +372,7 @@ def _record_repair_terminal(
             }
         )
     store.append_unique_record(
-        (cell.model_id, cell.task_id, "REPAIR_CELL_TERMINAL"),
+        (cell.model_id, cell.task_id, terminal_stage),
         payload,
     )
     return result
@@ -362,7 +393,7 @@ def _repair_terminal_record(
     store: ProductionEvidenceStore,
     cell: ProductionRepairCell,
 ) -> Mapping[str, object] | None:
-    coordinate = (cell.model_id, cell.task_id, "REPAIR_CELL_TERMINAL")
+    coordinate = (cell.model_id, cell.task_id, _repair_terminal_stage(cell.repair_streams))
     for record in store.read_records():
         raw = record.get("record_coordinate")
         if isinstance(raw, list) and tuple(raw) == coordinate:
@@ -1084,12 +1115,13 @@ def _finish_repair_worker(
     reason: str,
     failure_kind: Literal["resource", "environment", "evidence"],
     cells: Sequence[ProductionRepairCellResult],
+    phase: str,
 ) -> ProductionRepairWorkerResult:
     store.update_status(
         lifecycle_status=lifecycle_status,
         scientific_status=scientific_status,
         reason=reason,
-        phase="REPAIR",
+        phase=phase,
         progress={"completed_cells": len(cells), "expected_cells": 2},
         summary={"failure_kind": failure_kind, "cells": [asdict(cell) for cell in cells]},
     )
@@ -1106,11 +1138,16 @@ def _finish_repair_worker(
 def _repair_worker_result_from_store(
     store: ProductionEvidenceStore,
     model_id: str,
+    *,
+    repair_streams: tuple[int, ...],
 ) -> ProductionRepairWorkerResult:
+    terminal_stage = _repair_terminal_stage(repair_streams)
     cells = tuple(
         _repair_result_from_terminal(record)
         for record in store.read_records()
-        if record.get("schema") == _REPAIR_CELL_SCHEMA and record.get("model_id") == model_id
+        if record.get("schema") == _REPAIR_CELL_SCHEMA
+        and record.get("model_id") == model_id
+        and record.get("stage") == terminal_stage
     )
     if tuple(cell.task_id for cell in cells) != _TASK_IDS:
         raise ValueError("completed production repair lacks both terminal cells")
@@ -1118,9 +1155,21 @@ def _repair_worker_result_from_store(
         model_id=model_id,
         lifecycle_status="COMPLETE",
         scientific_status="INCONCLUSIVE",
-        reason="first_stage_repair_complete_confirmation_not_decided",
+        reason=(
+            "confirmation_repair_complete_final_aggregation_pending"
+            if repair_streams == EXPANDED_REPAIR_STREAMS
+            else "first_stage_repair_complete_confirmation_not_decided"
+        ),
         cells=cells,
     )
+
+
+def _repair_terminal_stage(repair_streams: tuple[int, ...]) -> str:
+    if repair_streams == STAGE_REPAIR_STREAMS:
+        return "REPAIR_CELL_TERMINAL"
+    if repair_streams == EXPANDED_REPAIR_STREAMS:
+        return "REPAIR_CONFIRMATION_TERMINAL"
+    raise ValueError("production repair stream budget is invalid")
 
 
 def _validate_repair_spec(spec: ProductionRepairSpec, model_id: str) -> None:

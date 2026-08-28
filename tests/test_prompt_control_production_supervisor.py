@@ -680,3 +680,80 @@ def test_runner_advances_internal_worker_from_analysis_to_repair(
     assert calls == [(GRANITE, shard, dependency)]
     assert result["lifecycle_status"] == "COMPLETE"
     assert result["outputs"] == []
+
+
+def test_confirmation_supervisors_launch_frozen_continuation_stages(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_production_executor import ProductionEvidenceStore
+    from promptcontrollab.prompt_control_production_supervisor import (
+        ProductionRepairSupervisorDependencies,
+        ProductionTrainingSupervisorDependencies,
+        ProductionWorkerOutcome,
+        run_production_confirmation_repair_supervisor,
+        run_production_confirmation_training_supervisor,
+    )
+
+    spec = _spec(tmp_path)
+    store = ProductionEvidenceStore(spec.evidence_dir)
+    store.initialize(spec.protocol_dict())
+    launches: list[tuple[str, str]] = []
+
+    def dependencies(reason: str) -> ProductionTrainingSupervisorDependencies:
+        return ProductionTrainingSupervisorDependencies(
+            acquire_leases=lambda requested, preferred: tuple(
+                _Lease(index + 1) for index in range(requested)
+            ),
+            inspect_worker=lambda model_id: None,
+            run_worker=lambda launch: (
+                launches.append((launch.model_id, launch.stage))
+                or ProductionWorkerOutcome.complete(launch.model_id)
+            ),
+            merge_worker_evidence=lambda outcomes: {
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+                "conditional_status": "NOT_RUN",
+                "reason": reason,
+            },
+        )
+
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="all_point_gates_passed",
+        phase="CONFIRMATION_REQUESTED",
+    )
+    training = run_production_confirmation_training_supervisor(
+        spec,
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        dependencies=dependencies("required_confirmation_training_complete"),
+    )
+    assert training.required_terminal is True
+    assert launches == [
+        (GRANITE, "CONFIRMATION_TRAINING"),
+        (MINISTRAL, "CONFIRMATION_TRAINING"),
+    ]
+
+    launches.clear()
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="required_confirmation_training_complete",
+        phase="CONFIRMATION_TRAINING_REQUIRED_COMPLETE",
+    )
+    repair_deps = dependencies("required_confirmation_repair_complete")
+    repair = run_production_confirmation_repair_supervisor(
+        spec,
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        dependencies=ProductionRepairSupervisorDependencies(
+            acquire_leases=repair_deps.acquire_leases,
+            inspect_worker=repair_deps.inspect_worker,
+            run_worker=repair_deps.run_worker,
+            merge_worker_evidence=repair_deps.merge_worker_evidence,
+        ),
+    )
+    assert repair.required_terminal is True
+    assert launches == [
+        (GRANITE, "CONFIRMATION_REPAIR"),
+        (MINISTRAL, "CONFIRMATION_REPAIR"),
+    ]

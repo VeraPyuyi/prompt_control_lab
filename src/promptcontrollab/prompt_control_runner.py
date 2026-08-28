@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
@@ -41,12 +41,17 @@ from promptcontrollab.prompt_control_production_analysis_executor import (
     build_default_production_analysis_dependencies,
     execute_production_analysis_worker,
 )
+from promptcontrollab.prompt_control_production_confirmation import (
+    decide_confirmation_expansion,
+    evaluate_production_terminal,
+)
 from promptcontrollab.prompt_control_production_executor import (
     ProductionEvidenceStore,
     ProductionP0Dependencies,
     build_default_production_p0_dependencies,
     execute_production_p0_worker,
 )
+from promptcontrollab.prompt_control_production_repair import EXPANDED_REPAIR_STREAMS
 from promptcontrollab.prompt_control_production_repair_executor import (
     ProductionRepairDependencies,
     build_default_production_repair_dependencies,
@@ -54,12 +59,16 @@ from promptcontrollab.prompt_control_production_repair_executor import (
 )
 from promptcontrollab.prompt_control_production_supervisor import (
     ProductionAnalysisSupervisorDependencies,
+    ProductionConfirmationRepairSupervisorDependencies,
+    ProductionConfirmationTrainingSupervisorDependencies,
     ProductionRepairSupervisorDependencies,
     ProductionSupervisorDependencies,
     ProductionSupervisorResult,
     ProductionTrainingSupervisorDependencies,
     resolve_production_worker_context,
     run_production_analysis_supervisor,
+    run_production_confirmation_repair_supervisor,
+    run_production_confirmation_training_supervisor,
     run_production_p0_supervisor,
     run_production_repair_supervisor,
     run_production_training_supervisor,
@@ -67,6 +76,7 @@ from promptcontrollab.prompt_control_production_supervisor import (
 from promptcontrollab.prompt_control_production_training import (
     ProductionTrainingDependencies,
     build_default_production_training_dependencies,
+    execute_production_confirmation_training_worker,
     execute_production_training_worker,
 )
 from promptcontrollab.prompt_control_reporting import (
@@ -590,6 +600,16 @@ def run_prompt_control_diagnosis(
     production_repair_supervisor_dependencies: ProductionRepairSupervisorDependencies
     | object
     | None = None,
+    production_confirmation_training_supervisor_dependencies: (
+        ProductionConfirmationTrainingSupervisorDependencies
+    )
+    | object
+    | None = None,
+    production_confirmation_repair_supervisor_dependencies: (
+        ProductionConfirmationRepairSupervisorDependencies
+    )
+    | object
+    | None = None,
 ) -> JsonDict:
     """Run the paper entrypoint, degrading safely when production evidence is absent."""
 
@@ -598,6 +618,53 @@ def run_prompt_control_diagnosis(
         worker_context = resolve_production_worker_context(spec)
         if worker_context is not None:
             worker_phase = _production_store_phase(worker_context.evidence_dir)
+            if worker_phase in {"CONFIRMATION_TRAINING_COMPLETE", "CONFIRMATION_REPAIR"}:
+                repair_dependencies = (
+                    build_default_production_repair_dependencies(spec)
+                    if production_repair_dependencies is None
+                    else cast(
+                        ProductionRepairDependencies,
+                        production_repair_dependencies,
+                    )
+                )
+                repair_result = execute_production_repair_worker(
+                    spec,
+                    model_id=worker_context.model_id,
+                    evidence_dir=worker_context.evidence_dir,
+                    dependencies=repair_dependencies,
+                    repair_streams=EXPANDED_REPAIR_STREAMS,
+                )
+                return {
+                    "status": repair_result.lifecycle_status,
+                    "lifecycle_status": repair_result.lifecycle_status,
+                    "scientific_status": repair_result.scientific_status,
+                    "scientific_validation": False,
+                    "reason": repair_result.reason,
+                    "outputs": [],
+                }
+            if worker_phase in {"REPAIR_COMPLETE", "CONFIRMATION_TRAINING"}:
+                training_dependencies = (
+                    build_default_production_training_dependencies(spec)
+                    if production_training_dependencies is None
+                    else cast(
+                        ProductionTrainingDependencies,
+                        production_training_dependencies,
+                    )
+                )
+                training_result = execute_production_confirmation_training_worker(
+                    spec,
+                    model_id=worker_context.model_id,
+                    evidence_dir=worker_context.evidence_dir,
+                    dependencies=training_dependencies,
+                )
+                return {
+                    "status": training_result.lifecycle_status,
+                    "lifecycle_status": training_result.lifecycle_status,
+                    "scientific_status": training_result.scientific_status,
+                    "scientific_validation": False,
+                    "reason": training_result.reason,
+                    "outputs": [],
+                }
             if worker_phase in {"ANALYSIS_COMPLETE", "REPAIR", "REPAIR_COMPLETE"}:
                 repair_dependencies = (
                     build_default_production_repair_dependencies(spec)
@@ -689,20 +756,95 @@ def run_prompt_control_diagnosis(
         canonical_phase = _production_store_phase(spec.evidence_dir)
         if canonical_phase == "INVALID_EVIDENCE":
             return _publish_production_p0_outputs(spec, out_dir)
-        if canonical_phase in {"REPAIR_REQUIRED_COMPLETE", "REPAIR_ALL_COMPLETE"}:
+        if canonical_phase in {
+            "PRODUCTION_REQUIRED_COMPLETE",
+            "PRODUCTION_STOPPED_FALSIFIED",
+            "PRODUCTION_STOPPED_INCONCLUSIVE",
+        }:
+            return _publish_minimal_production_outputs(spec, out_dir)
+        if canonical_phase == "CONFIRMATION_TRAINING_REQUIRED_COMPLETE":
             canonical_status = ProductionEvidenceStore.open(
                 cast(Path, spec.evidence_dir)
             ).read_status()
             if canonical_status["scientific_status"] == "INVALID":
+                return _publish_minimal_production_outputs(spec, out_dir)
+            confirmation_repair = run_production_confirmation_repair_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if production_confirmation_repair_supervisor_dependencies is None
+                    else cast(
+                        ProductionConfirmationRepairSupervisorDependencies,
+                        production_confirmation_repair_supervisor_dependencies,
+                    )
+                ),
+            )
+            return _production_supervisor_payload(confirmation_repair)
+        if canonical_phase == "CONFIRMATION_REQUESTED":
+            confirmation_training = run_production_confirmation_training_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if production_confirmation_training_supervisor_dependencies is None
+                    else cast(
+                        ProductionConfirmationTrainingSupervisorDependencies,
+                        production_confirmation_training_supervisor_dependencies,
+                    )
+                ),
+            )
+            return _production_supervisor_payload(confirmation_training)
+        if canonical_phase in {"REPAIR_REQUIRED_COMPLETE", "REPAIR_ALL_COMPLETE"}:
+            canonical_store = ProductionEvidenceStore.open(cast(Path, spec.evidence_dir))
+            canonical_status = canonical_store.read_status()
+            if canonical_status["scientific_status"] == "INVALID":
                 return _publish_production_p0_outputs(spec, out_dir)
-            return {
-                "status": "COMPLETE",
-                "lifecycle_status": "COMPLETE",
-                "scientific_status": "INCONCLUSIVE",
-                "scientific_validation": False,
-                "reason": "first_stage_repair_complete_confirmation_not_decided",
-                "outputs": [],
-            }
+            confirmation = decide_confirmation_expansion(canonical_store.read_records())
+            if confirmation.decision == "EXPAND":
+                canonical_store.update_status(
+                    lifecycle_status="COMPLETE",
+                    scientific_status="INCONCLUSIVE",
+                    reason=confirmation.reason,
+                    phase="CONFIRMATION_REQUESTED",
+                    summary={
+                        "confirmation_decision": confirmation.decision,
+                        "passing_cells": confirmation.passing_cells,
+                        "cells": [asdict(cell) for cell in confirmation.cells],
+                    },
+                )
+                confirmation_training = run_production_confirmation_training_supervisor(
+                    spec,
+                    spec_path=spec_path,
+                    out_dir=out_dir,
+                    dependencies=(
+                        None
+                        if production_confirmation_training_supervisor_dependencies is None
+                        else cast(
+                            ProductionConfirmationTrainingSupervisorDependencies,
+                            production_confirmation_training_supervisor_dependencies,
+                        )
+                    ),
+                )
+                return _production_supervisor_payload(confirmation_training)
+            canonical_store.update_status(
+                lifecycle_status="COMPLETE",
+                scientific_status="INCONCLUSIVE",
+                reason=confirmation.reason,
+                phase=(
+                    "PRODUCTION_STOPPED_FALSIFIED"
+                    if confirmation.decision == "STOP_FALSIFIED"
+                    else "PRODUCTION_STOPPED_INCONCLUSIVE"
+                ),
+                summary={
+                    "confirmation_decision": confirmation.decision,
+                    "passing_cells": confirmation.passing_cells,
+                    "cells": [asdict(cell) for cell in confirmation.cells],
+                },
+            )
+            return _publish_minimal_production_outputs(spec, out_dir)
         if canonical_phase in {"ANALYSIS_REQUIRED_COMPLETE", "ANALYSIS_ALL_COMPLETE"}:
             canonical_status = ProductionEvidenceStore.open(
                 cast(Path, spec.evidence_dir)
@@ -997,6 +1139,213 @@ def _publish_production_p0_outputs(
         "reason": str(claim["reason"]),
         "outputs": [path.name for path in written],
     }
+
+
+def _publish_minimal_production_outputs(
+    spec: PromptControlExperimentSpec,
+    out_dir: Path,
+) -> JsonDict:
+    """Publish only whitelisted summaries from the terminal v3 production panel."""
+
+    if spec.evidence_dir is None:
+        raise ValueError("production publication requires evidence_dir")
+    try:
+        store = ProductionEvidenceStore.open(spec.evidence_dir)
+        internal_status = store.read_status()
+        phase = str(internal_status["phase"])
+        records = store.read_records()
+        if internal_status["lifecycle_status"] != "COMPLETE":
+            raise ValueError("minimal production panel is not terminal")
+        if internal_status["scientific_status"] == "INVALID":
+            status = PromptControlStatus.INVALID
+            reason = str(internal_status["reason"])
+            terminal_cells: list[JsonDict] = []
+        else:
+            terminal = evaluate_production_terminal(
+                records,
+                confirmation_completed=phase == "PRODUCTION_REQUIRED_COMPLETE",
+            )
+            status = PromptControlStatus(terminal.status)
+            if phase == "PRODUCTION_STOPPED_FALSIFIED":
+                status = PromptControlStatus.FALSIFIED
+            elif phase == "PRODUCTION_STOPPED_INCONCLUSIVE":
+                status = PromptControlStatus.INCONCLUSIVE
+            reason = terminal.reason
+            terminal_cells = [cast(JsonDict, asdict(cell)) for cell in terminal.cells]
+        analysis = _public_production_analysis(records)
+        repairs = _public_production_repairs(
+            records,
+            confirmation_completed=phase == "PRODUCTION_REQUIRED_COMPLETE",
+        )
+    except (KeyError, OSError, TypeError, ValueError):
+        status = PromptControlStatus.INVALID
+        reason = "Minimal production evidence failed closed consistency validation."
+        records = ()
+        analysis = []
+        repairs = []
+        terminal_cells = []
+        phase = "INVALID_EVIDENCE"
+    documents = _build_documents(
+        spec,
+        status=status,
+        reason=reason,
+        raw_record_count=len(records),
+    )
+    documents["theory_certificate"]["status"] = PromptControlStatus.INCONCLUSIVE.value
+    documents["effect_decomposition"]["measurements"] = analysis
+    documents["effect_decomposition"]["panel"] = "minimal_production_v3"
+    documents["stability_transfer"]["measurements"] = analysis
+    documents["stability_transfer"]["repair_measurements"] = repairs
+    routing_enabled = bool(analysis) and all(
+        item.get("causal_routing_language_enabled") is True for item in analysis
+    )
+    documents["routing_factorial"]["causal_language_enabled"] = routing_enabled
+    documents["routing_factorial"]["measurements"] = [
+        {
+            "model_id": item["model_id"],
+            "task_id": item["task_id"],
+            "causal_language_enabled": item["causal_routing_language_enabled"],
+        }
+        for item in analysis
+    ]
+    claim = documents["claim_check"]
+    claim["scientific_validation"] = status is PromptControlStatus.SUPPORTED_WITHIN_SCOPE
+    claim["terminal_phase"] = phase
+    claim["required_cells"] = terminal_cells
+    claim["missing_evidence"] = (
+        [] if status is PromptControlStatus.SUPPORTED_WITHIN_SCOPE else [reason]
+    )
+    claim["failed_gates"] = _terminal_gate_names(terminal_cells, expected=False)
+    claim["passed_gates"] = _terminal_gate_names(terminal_cells, expected=True)
+    written = write_prompt_control_outputs(out_dir, documents)
+    scan_prompt_control_outputs(written)
+    return {
+        "status": status.value,
+        "lifecycle_status": "COMPLETE",
+        "scientific_status": status.value,
+        "scientific_validation": status is PromptControlStatus.SUPPORTED_WITHIN_SCOPE,
+        "reason": reason,
+        "outputs": [path.name for path in written],
+    }
+
+
+def _public_production_analysis(records: tuple[JsonDict, ...]) -> list[JsonDict]:
+    result: list[JsonDict] = []
+    for record in records:
+        if record.get("stage") != "ANALYSIS_CELL_TERMINAL":
+            continue
+        prediction = record.get("prediction")
+        gate = record.get("false_accept_gate")
+        ig = record.get("ig")
+        result.append(
+            {
+                "model_id": str(record.get("model_id")),
+                "task_id": str(record.get("task_id")),
+                "status": str(record.get("status")),
+                "reason": str(record.get("reason")),
+                "full_pair_count": len(cast(list[object], record.get("full_pair_ids", []))),
+                "heldout_prediction_samples": int(
+                    cast(int, record.get("heldout_prediction_samples", 0))
+                ),
+                "prediction": _public_fields(
+                    prediction,
+                    (
+                        "decision",
+                        "sample_count",
+                        "item_count",
+                        "pair_count",
+                        "primary_mae",
+                        "norm_mae",
+                        "random_mae",
+                        "norm_reduction_fraction",
+                        "random_reduction_fraction",
+                        "norm_improvement",
+                        "random_improvement",
+                        "bootstrap_status",
+                    ),
+                ),
+                "false_accept_gate": _public_fields(
+                    gate,
+                    (
+                        "decision",
+                        "item_count",
+                        "pair_count",
+                        "pcl_true_accept_recall",
+                        "score_true_accept_recall",
+                        "pcl_false_accept_rate",
+                        "score_false_accept_rate",
+                        "reduction_fraction",
+                    ),
+                ),
+                "integrated_gradients": _public_fields(
+                    ig,
+                    (
+                        "primary_sample_count",
+                        "single_position_sample_count",
+                        "primary_quality_passed",
+                        "primary_quality",
+                        "single_position_quality",
+                        "single_position_sensitivity",
+                    ),
+                ),
+                "causal_routing_language_enabled": (
+                    record.get("causal_routing_language_enabled") is True
+                ),
+            }
+        )
+    return result
+
+
+def _public_production_repairs(
+    records: tuple[JsonDict, ...],
+    *,
+    confirmation_completed: bool,
+) -> list[JsonDict]:
+    stage = "REPAIR_CONFIRMATION_TERMINAL" if confirmation_completed else "REPAIR_CELL_TERMINAL"
+    result: list[JsonDict] = []
+    for record in records:
+        if record.get("stage") != stage:
+            continue
+        result.append(
+            {
+                "model_id": str(record.get("model_id")),
+                "task_id": str(record.get("task_id")),
+                "decision": str(record.get("decision")),
+                "reason": str(record.get("reason")),
+                "repair_stream_count": int(cast(int, record.get("repair_stream_count", 0))),
+                "heldout_measurement_count": int(
+                    cast(int, record.get("heldout_measurement_count", 0))
+                ),
+                "selection_loss_noninferior": (
+                    record.get("selection_loss_noninferior") is True
+                ),
+                "selected_vs_random": _public_fields(
+                    record.get("selected_vs_random"),
+                    ("overall_risk", "parse_failure", "conditional_error"),
+                ),
+                "selected_vs_wrong": _public_fields(
+                    record.get("selected_vs_wrong"),
+                    ("overall_risk", "parse_failure", "conditional_error"),
+                ),
+            }
+        )
+    return result
+
+
+def _public_fields(value: object, names: tuple[str, ...]) -> JsonDict:
+    if not isinstance(value, Mapping):
+        return {}
+    return {name: cast(Any, value[name]) for name in names if name in value}
+
+
+def _terminal_gate_names(cells: list[JsonDict], *, expected: bool) -> list[str]:
+    names: list[str] = []
+    for cell in cells:
+        prefix = f"{cell['model_id']}:{cell['task_id']}"
+        for field in ("prediction_passed", "gate_passed", "ig_passed", "repair_passed"):
+            if cell.get(field) is expected:
+                names.append(f"{prefix}:{field.removesuffix('_passed')}")
+    return names
 
 
 def _inspect_production_evidence(

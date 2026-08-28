@@ -222,3 +222,63 @@ def test_training_worker_expands_only_cell_with_too_few_pairs(tmp_path: Path) ->
     assert [seed for task, seed in session.training_calls if task == "MATH-500"] == list(
         range(2101, 2109)
     )
+
+
+def test_confirmation_training_expands_both_cells_to_sixteen_seeds(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_production_executor import ProductionEvidenceStore
+    from promptcontrollab.prompt_control_production_training import (
+        ProductionTrainingDependencies,
+        execute_production_confirmation_training_worker,
+        execute_production_training_worker,
+    )
+
+    root = (tmp_path / "worker").resolve()
+    _initialize_p0(root)
+    session = _Session()
+    tensors: dict[str, dict[str, np.ndarray[Any, Any]]] = {}
+
+    @contextmanager
+    def model_session(model_id: str) -> Iterator[_Session]:
+        assert model_id == GRANITE
+        yield session
+
+    dependencies = ProductionTrainingDependencies(
+        model_session=model_session,
+        pre_item_boundary=lambda: None,
+        write_tensors=lambda path, arrays: tensors.__setitem__(
+            path.as_posix(), {name: value.copy() for name, value in arrays.items()}
+        ),
+        read_tensors=lambda path: tensors[path.as_posix()],
+    )
+    execute_production_training_worker(
+        _spec(root),
+        model_id=GRANITE,
+        evidence_dir=root,
+        dependencies=dependencies,
+    )
+    store = ProductionEvidenceStore.open(root)
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="first_stage_repair_complete_confirmation_not_decided",
+        phase="REPAIR_COMPLETE",
+    )
+
+    first = execute_production_confirmation_training_worker(
+        _spec(root),
+        model_id=GRANITE,
+        evidence_dir=root,
+        dependencies=dependencies,
+    )
+    second = execute_production_confirmation_training_worker(
+        _spec(root),
+        model_id=GRANITE,
+        evidence_dir=root,
+        dependencies=dependencies,
+    )
+
+    assert first == second
+    assert first.completed_runs == 32
+    assert first.expanded_cells == ("ECQA", "MATH-500")
+    assert len(session.training_calls) == 32
+    assert store.read_status()["phase"] == "CONFIRMATION_TRAINING_COMPLETE"
