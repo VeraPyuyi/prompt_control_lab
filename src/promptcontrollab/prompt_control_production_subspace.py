@@ -10,9 +10,9 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -26,6 +26,8 @@ from promptcontrollab.prompt_control_production_analysis import (
 
 PRODUCTION_RANK_GRID = (1, 2, 4, 8, 16, 32)
 PRODUCTION_CROSSFIT_FOLDS = 5
+
+_SUBSPACE_AUTHORITY = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +62,7 @@ class CrossFitFoldSummary:
     residuals_by_rank: tuple[tuple[int, float], ...]
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class CrossFittedProductionSubspace:
     """Immutable full-calibration basis selected without token-vector retention."""
 
@@ -75,7 +77,37 @@ class CrossFittedProductionSubspace:
     tail_energy: float
     candidates: tuple[RankCrossValidationCandidate, ...]
     folds: tuple[CrossFitFoldSummary, ...]
+    _analysis_plan_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
     weighting: str = "token_position_equal_weight"
+    source_role: Literal["calibration_core"] = "calibration_core"
+    calibration_item_count: int = CALIBRATION_CORE_ITEMS
+    random_draw_count: int = CALIBRATION_RANDOM_DRAWS
+
+    def __init__(self) -> None:
+        raise TypeError("production subspaces must be fitted from calibration evidence")
+
+
+def validate_cross_fitted_production_subspace(
+    subspace: CrossFittedProductionSubspace,
+    plan: ProductionAnalysisPlan,
+) -> None:
+    """Verify factory authority and exact calibration-plan provenance."""
+
+    if not isinstance(subspace, CrossFittedProductionSubspace) or (
+        subspace._authority is not _SUBSPACE_AUTHORITY
+    ):
+        raise ValueError("production subspace lacks calibration factory authority")
+    if not isinstance(plan, ProductionAnalysisPlan) or (
+        subspace._analysis_plan_token is not plan._plan_token
+    ):
+        raise ValueError("production subspace is not bound to the selected analysis plan")
+    if (
+        subspace.source_role != "calibration_core"
+        or subspace.calibration_item_count != CALIBRATION_CORE_ITEMS
+        or subspace.random_draw_count != CALIBRATION_RANDOM_DRAWS
+    ):
+        raise ValueError("production subspace calibration provenance is invalid")
 
 
 def select_one_se_rank(
@@ -264,19 +296,30 @@ def fit_cross_fitted_production_subspace(
     tail_energy = float(spectral_tail.sum())
     if not math.isfinite(tail_energy) or tail_energy < 0.0:
         raise ValueError("selected spectral tail is invalid")
-    return CrossFittedProductionSubspace(
-        rank=selected.rank,
-        state_dimension=dimension,
-        observation_count=count,
-        basis=_immutable_float64(basis),
-        projector=_immutable_float64(projector),
-        second_moment=_immutable_float64(full_moment),
-        spectrum=_immutable_float64(full_spectrum),
-        spectral_tail=_immutable_float64(spectral_tail),
-        tail_energy=tail_energy,
-        candidates=candidates,
-        folds=tuple(fold_summaries),
-    )
+    result = object.__new__(CrossFittedProductionSubspace)
+    values: dict[str, Any] = {
+        "rank": selected.rank,
+        "state_dimension": dimension,
+        "observation_count": count,
+        "basis": _immutable_float64(basis),
+        "projector": _immutable_float64(projector),
+        "second_moment": _immutable_float64(full_moment),
+        "spectrum": _immutable_float64(full_spectrum),
+        "spectral_tail": _immutable_float64(spectral_tail),
+        "tail_energy": tail_energy,
+        "candidates": candidates,
+        "folds": tuple(fold_summaries),
+        "weighting": "token_position_equal_weight",
+        "source_role": "calibration_core",
+        "calibration_item_count": CALIBRATION_CORE_ITEMS,
+        "random_draw_count": CALIBRATION_RANDOM_DRAWS,
+        "_analysis_plan_token": plan._plan_token,
+        "_authority": _SUBSPACE_AUTHORITY,
+    }
+    for name, value in values.items():
+        object.__setattr__(result, name, value)
+    validate_cross_fitted_production_subspace(result, plan)
+    return result
 
 
 def _validate_observation(

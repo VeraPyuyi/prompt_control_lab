@@ -113,10 +113,50 @@ cf_ped:
     - prompt_difference_norm
     - spectral_tail
   ridge_alpha_grid: 0.0001, 0.001, 0.01, 0.1, 1, 10, 100, 1000, 10000
-  ridge_selection: one_standard_error
+  ridge_selection: one_standard_error_strongest_regularization
   baseline_families: norm_only, random_subspace
   random_subspace_baselines: 32
+  random_subspace_seeds:
+    - 4201
+    - 4202
+    - 4203
+    - 4204
+    - 4205
+    - 4206
+    - 4207
+    - 4208
+    - 4209
+    - 4210
+    - 4211
+    - 4212
+    - 4213
+    - 4214
+    - 4215
+    - 4216
+    - 4217
+    - 4218
+    - 4219
+    - 4220
+    - 4221
+    - 4222
+    - 4223
+    - 4224
+    - 4225
+    - 4226
+    - 4227
+    - 4228
+    - 4229
+    - 4230
+    - 4231
+    - 4232
   random_subspace_aggregation: per_item_median
+  bootstrap_samples: 10000
+  bootstrap_seed: 20260828
+  bootstrap_degenerate_policy: inconclusive
+  score_only_definition: absolute_paired_token_normalized_loss_difference
+  gate_threshold_selection: development_balanced_error_deterministic
+  gate_tie_break: score_then_item_pair_lexicographic
+  gate_recall_matching: exact_stable_accept_count
   heldout_mae_reduction_threshold: 0.10
   gate_false_accept_reduction_threshold: 0.50
   required_models: ibm-granite/granite-4.1-8b, mistralai/Ministral-3-8B-Instruct-2512-BF16
@@ -360,6 +400,20 @@ def test_v3_normalization_preserves_every_frozen_group_value(tmp_path: Path) -> 
     )
     assert groups["cf_ped"]["heldout_mae_reduction_threshold"] == 0.10
     assert groups["cf_ped"]["gate_false_accept_reduction_threshold"] == 0.50
+    assert groups["cf_ped"]["ridge_selection"] == (
+        "one_standard_error_strongest_regularization"
+    )
+    assert groups["cf_ped"]["bootstrap_samples"] == 10000
+    assert groups["cf_ped"]["bootstrap_seed"] == 20260828
+    assert groups["cf_ped"]["score_only_definition"] == (
+        "absolute_paired_token_normalized_loss_difference"
+    )
+    assert groups["cf_ped"]["gate_threshold_selection"] == (
+        "development_balanced_error_deterministic"
+    )
+    assert groups["cf_ped"]["gate_tie_break"] == (
+        "score_then_item_pair_lexicographic"
+    )
     assert groups["cf_ped"]["required_model_task_cells"] == 4
     assert groups["routing"]["heldout_factorial_items"] == 128
     assert groups["routing"]["numerical_p0_items_per_required_model_task"] == 32
@@ -461,6 +515,16 @@ def test_v3_rejects_unknown_or_missing_fields_at_each_supported_level(
             "gate_false_accept_reduction_threshold: 0.50",
             "gate_false_accept_reduction_threshold: 0.49",
             "cf_ped.gate_false_accept_reduction_threshold",
+        ),
+        (
+            "gate_threshold_selection: development_balanced_error_deterministic",
+            "gate_threshold_selection: heldout_best",
+            "cf_ped.gate_threshold_selection",
+        ),
+        (
+            "bootstrap_seed: 20260828",
+            "bootstrap_seed: 7",
+            "cf_ped.bootstrap_seed",
         ),
         (
             "heldout_factorial_items: 128",

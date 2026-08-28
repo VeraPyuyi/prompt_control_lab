@@ -26,9 +26,11 @@ from promptcontrollab.prompt_control_production_data import (
 )
 from promptcontrollab.prompt_control_production_subspace import (
     PRODUCTION_RANK_GRID,
+    CrossFittedProductionSubspace,
     RankCrossValidationCandidate,
     fit_cross_fitted_production_subspace,
     select_one_se_rank,
+    validate_cross_fitted_production_subspace,
 )
 
 _POOL_COUNTS = {
@@ -135,6 +137,11 @@ def test_crossfit_consumes_once_groups_items_and_returns_immutable_arrays() -> N
         for index, left in enumerate(validation_groups)
         for right in validation_groups[index + 1 :]
     )
+    validate_cross_fitted_production_subspace(result, plan)
+    with pytest.raises(ValueError, match="selected analysis plan"):
+        validate_cross_fitted_production_subspace(result, _plan())
+    with pytest.raises(TypeError, match="must be fitted"):
+        CrossFittedProductionSubspace()
 
 
 def test_one_se_uses_best_candidates_se_then_selects_smallest_rank() -> None:

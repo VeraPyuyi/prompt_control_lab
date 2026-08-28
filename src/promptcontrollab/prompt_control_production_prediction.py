@@ -11,9 +11,8 @@ from __future__ import annotations
 import math
 import statistics
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from numbers import Integral
 from typing import Any, Literal
 
 import numpy as np
@@ -34,6 +33,7 @@ from promptcontrollab.prompt_control_production_analysis import (
 )
 from promptcontrollab.prompt_control_production_subspace import (
     CrossFittedProductionSubspace,
+    validate_cross_fitted_production_subspace,
 )
 
 PREDICTOR_FEATURE_NAMES = (
@@ -55,12 +55,23 @@ RANDOM_SUBSPACE_SEEDS = tuple(range(4201, 4201 + RANDOM_SUBSPACE_COUNT))
 PREDICTION_FOLDS = 5
 PREDICTION_REDUCTION_THRESHOLD = 0.10
 FALSE_ACCEPT_REDUCTION_THRESHOLD = 0.50
+PREDICTION_BOOTSTRAP_SAMPLES = 10_000
+PREDICTION_BOOTSTRAP_SEED = 20260828
+SCORE_ONLY_DEFINITION = "absolute_paired_token_normalized_loss_difference"
+GATE_THRESHOLD_SELECTION = "development_balanced_error_deterministic"
+GATE_TIE_BREAK = "score_then_item_pair_lexicographic"
+GATE_RECALL_MATCHING = "exact_stable_accept_count"
+BOOTSTRAP_DEGENERATE_POLICY = "inconclusive"
 
 PredictionDecision = Literal["PASS", "FALSIFIED", "INCONCLUSIVE"]
 
 _PLAN_AUTHORITY = object()
 _SAMPLE_AUTHORITY = object()
+_REQUEST_AUTHORITY = object()
+_RECEIPT_AUTHORITY = object()
+_COLLECTION_AUTHORITY = object()
 _OBSERVATION_AUTHORITY = object()
+_EVIDENCE_AUTHORITY = object()
 _BUNDLE_AUTHORITY = object()
 _THRESHOLD_AUTHORITY = object()
 
@@ -85,15 +96,22 @@ def _immutable_float_array(
     )
 
 
+@dataclass(slots=True)
+class _PredictionLifecycle:
+    gradients_collected: bool = False
+    evidence_joined: bool = False
+    terminal_evaluated: bool = False
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class PredictionSampleHandle:
-    """One predeclared real-pair/item coordinate."""
+    """A safe pair/item coordinate that exposes no comparison outcome."""
 
     pair_id: str
     item_handle: AnalysisItemHandle
-    left_observation: RunItemObservation = field(repr=False, compare=False)
-    right_observation: RunItemObservation = field(repr=False, compare=False)
-    prompt_difference_norm: float
+    reference_seed: int
+    comparison_seed: int
+    state_shape: tuple[int, int]
     _plan_token: object = field(repr=False, compare=False)
     _sample_token: object = field(repr=False, compare=False)
     _authority: object = field(repr=False, compare=False)
@@ -111,13 +129,23 @@ class PredictionSampleHandle:
 
 
 @dataclass(frozen=True, slots=True, init=False)
+class _BoundPredictionSample:
+    handle: PredictionSampleHandle
+    reference_prompt: NDArray[Any]
+    reference_observation: RunItemObservation
+    comparison_observation: RunItemObservation
+    prompt_difference_norm: float
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class ProductionPredictionPlan:
-    """Exact three-pair prediction design allocated from verified runs."""
+    """Exact three-pair design with a one-shot gradient capability."""
 
     analysis_plan: ProductionAnalysisPlan
     pair_ids: tuple[str, ...]
     sample_handles: tuple[PredictionSampleHandle, ...]
-    _bound_runs: tuple[VerifiedProductionRun, ...] = field(repr=False, compare=False)
+    _bound_samples: tuple[_BoundPredictionSample, ...] = field(repr=False, compare=False)
+    _lifecycle: _PredictionLifecycle = field(repr=False, compare=False)
     _plan_token: object = field(repr=False, compare=False)
     _authority: object = field(repr=False, compare=False)
 
@@ -133,8 +161,8 @@ class ProductionPredictionPlan:
         return tuple(sample for sample in self.sample_handles if sample.role == "development")
 
     @property
-    def heldout_sample_handles(self) -> tuple[PredictionSampleHandle, ...]:
-        return tuple(sample for sample in self.sample_handles if sample.role == "fully_heldout")
+    def heldout_sample_count(self) -> int:
+        return sum(sample.role == "fully_heldout" for sample in self.sample_handles)
 
 
 def build_production_prediction_plan(
@@ -152,6 +180,7 @@ def build_production_prediction_plan(
     by_seed = {run.seed: run for run in records}
     plan_token = object()
     samples: list[PredictionSampleHandle] = []
+    bound_samples: list[_BoundPredictionSample] = []
     pair_ids: list[str] = []
     for pair in selection.full_pairs:
         left = by_seed[pair.left_seed]
@@ -170,28 +199,43 @@ def build_production_prediction_plan(
             if (
                 left_observation.handle is not item_handle
                 or right_observation.handle is not item_handle
+                or left_observation.final_readout_states.shape
+                != right_observation.final_readout_states.shape
             ):
                 raise ValueError("run observations are not aligned to the analysis plan")
             sample = object.__new__(PredictionSampleHandle)
             values: dict[str, Any] = {
                 "pair_id": pair.pair_id,
                 "item_handle": item_handle,
-                "left_observation": left_observation,
-                "right_observation": right_observation,
-                "prompt_difference_norm": prompt_difference_norm,
+                "reference_seed": pair.left_seed,
+                "comparison_seed": pair.right_seed,
+                "state_shape": tuple(
+                    int(value) for value in left_observation.final_readout_states.shape
+                ),
                 "_plan_token": plan_token,
                 "_sample_token": object(),
                 "_authority": _SAMPLE_AUTHORITY,
             }
             for name, value in values.items():
                 object.__setattr__(sample, name, value)
+            bound = object.__new__(_BoundPredictionSample)
+            for name, value in {
+                "handle": sample,
+                "reference_prompt": left.prompt,
+                "reference_observation": left_observation,
+                "comparison_observation": right_observation,
+                "prompt_difference_norm": prompt_difference_norm,
+            }.items():
+                object.__setattr__(bound, name, value)
             samples.append(sample)
+            bound_samples.append(bound)
     plan = object.__new__(ProductionPredictionPlan)
     values = {
         "analysis_plan": analysis_plan,
         "pair_ids": tuple(pair_ids),
         "sample_handles": tuple(samples),
-        "_bound_runs": records,
+        "_bound_samples": tuple(bound_samples),
+        "_lifecycle": _PredictionLifecycle(),
         "_plan_token": plan_token,
         "_authority": _PLAN_AUTHORITY,
     }
@@ -201,23 +245,131 @@ def build_production_prediction_plan(
         raise ValueError("prediction selection design must contain 3 x 300 samples")
     if len(plan.development_sample_handles) != 300:
         raise ValueError("prediction development design must contain 3 x 100 samples")
-    if len(plan.heldout_sample_handles) != 600:
+    if plan.heldout_sample_count != 600:
         raise ValueError("prediction heldout design must contain 3 x 200 samples")
     return plan
 
 
 @dataclass(frozen=True, slots=True, init=False)
-class PredictionObservation:
-    """Reference-gradient evidence with outcomes derived from bound runs."""
+class GradientExecutionRequest:
+    """Safe capability passed to the gradient executor before outcome joining."""
+
+    pair_id: str
+    item_handle: AnalysisItemHandle
+    reference_seed: int
+    reference_prompt: NDArray[Any]
+    reference_states: NDArray[Any]
+    _request_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("gradient requests must be allocated by a prediction plan")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PredictionGradientReceipt:
+    """Unique private-authority receipt for one reference-only gradient."""
 
     sample_handle: PredictionSampleHandle
     reference_gradients: NDArray[Any]
+    _request_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("gradient receipts must be collected by the prediction executor")
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PredictionGradientCollection:
+    receipts: tuple[PredictionGradientReceipt, ...]
+    _plan_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("gradient collections must use the one-shot collector")
+
+
+def collect_prediction_gradient_receipts(
+    plan: ProductionPredictionPlan,
+    gradient_executor: Callable[[GradientExecutionRequest], Any],
+) -> PredictionGradientCollection:
+    """Execute the exact reference-only gradient panel once, before joining outcomes."""
+
+    _validate_prediction_plan(plan)
+    if not callable(gradient_executor):
+        raise TypeError("gradient_executor must be callable")
+    if plan._lifecycle.gradients_collected:
+        raise RuntimeError("prediction gradients have already been collected for this plan")
+    plan._lifecycle.gradients_collected = True
+    receipts: list[PredictionGradientReceipt] = []
+    for bound in plan._bound_samples:
+        request_token = object()
+        request = object.__new__(GradientExecutionRequest)
+        for name, value in {
+            "pair_id": bound.handle.pair_id,
+            "item_handle": bound.handle.item_handle,
+            "reference_seed": bound.handle.reference_seed,
+            "reference_prompt": _immutable_float_array(
+                bound.reference_prompt,
+                name="reference_prompt",
+                dimensions=2,
+                dtype=np.float32,
+            ),
+            "reference_states": _immutable_float_array(
+                bound.reference_observation.final_readout_states,
+                name="reference_states",
+                dimensions=2,
+                dtype=np.float32,
+            ),
+            "_request_token": request_token,
+            "_authority": _REQUEST_AUTHORITY,
+        }.items():
+            object.__setattr__(request, name, value)
+        raw_gradient = np.asarray(gradient_executor(request))
+        if raw_gradient.dtype != np.float32:
+            raise ValueError("prediction reference_gradients must use float32")
+        gradient = _immutable_float_array(
+            raw_gradient,
+            name="reference_gradients",
+            dimensions=2,
+            dtype=np.float32,
+        )
+        if gradient.shape != bound.handle.state_shape:
+            raise ValueError("reference gradient must match the declared [Q,H] state shape")
+        receipt = object.__new__(PredictionGradientReceipt)
+        for name, value in {
+            "sample_handle": bound.handle,
+            "reference_gradients": gradient,
+            "_request_token": request_token,
+            "_authority": _RECEIPT_AUTHORITY,
+        }.items():
+            object.__setattr__(receipt, name, value)
+        receipts.append(receipt)
+    collection = object.__new__(PredictionGradientCollection)
+    for name, value in {
+        "receipts": tuple(receipts),
+        "_plan_token": plan._plan_token,
+        "_authority": _COLLECTION_AUTHORITY,
+    }.items():
+        object.__setattr__(collection, name, value)
+    return collection
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PredictionObservation:
+    """Outcome-bound evidence created only after all gradients are sealed."""
+
+    sample_handle: PredictionSampleHandle
+    reference_gradients: NDArray[Any]
+    start_states: NDArray[Any]
+    end_states: NDArray[Any]
+    prompt_difference_norm: float
     target_behavior_instability: float
     score_only: float
     _authority: object = field(repr=False, compare=False)
 
     def __init__(self) -> None:
-        raise TypeError("prediction observations must use observe_prediction_sample")
+        raise TypeError("prediction observations must use the outcome join")
 
     @property
     def pair_id(self) -> str:
@@ -232,50 +384,112 @@ class PredictionObservation:
         return self.sample_handle.role
 
 
-def observe_prediction_sample(
-    sample_handle: PredictionSampleHandle,
-    *,
-    reference_gradients: Any,
-) -> PredictionObservation:
-    """Bind a left-reference readout gradient to one declared pair/item."""
+@dataclass(frozen=True, slots=True, init=False)
+class ProductionPredictionEvidence:
+    """Joined evidence with heldout outcomes available only to one terminal call."""
 
-    if not isinstance(sample_handle, PredictionSampleHandle) or (
-        sample_handle._authority is not _SAMPLE_AUTHORITY
+    prediction_plan: ProductionPredictionPlan
+    selection_observations: tuple[PredictionObservation, ...]
+    development_observations: tuple[PredictionObservation, ...]
+    _heldout_observations: tuple[PredictionObservation, ...] = field(
+        repr=False,
+        compare=False,
+    )
+    _evidence_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("prediction evidence must use the sealed outcome join")
+
+
+def join_prediction_evidence(
+    plan: ProductionPredictionPlan,
+    collection: PredictionGradientCollection,
+) -> ProductionPredictionEvidence:
+    """Join sealed gradients to outcomes once, after gradient execution is complete."""
+
+    _validate_prediction_plan(plan)
+    if not plan._lifecycle.gradients_collected:
+        raise RuntimeError("prediction gradients must be collected before outcomes are joined")
+    if plan._lifecycle.evidence_joined:
+        raise RuntimeError("prediction outcomes have already been joined for this plan")
+    plan._lifecycle.evidence_joined = True
+    if (
+        not isinstance(collection, PredictionGradientCollection)
+        or collection._authority is not _COLLECTION_AUTHORITY
+        or collection._plan_token is not plan._plan_token
     ):
-        raise ValueError("prediction observation requires a predeclared sample handle")
-    raw_gradient = np.asarray(reference_gradients)
-    if raw_gradient.dtype != np.float32:
-        raise ValueError("prediction reference_gradients must use float32")
-    gradient = _immutable_float_array(
-        raw_gradient,
-        name="reference_gradients",
-        dimensions=2,
-        dtype=np.float32,
-    )
-    left_states = sample_handle.left_observation.final_readout_states
-    right_states = sample_handle.right_observation.final_readout_states
-    if left_states.shape != right_states.shape or gradient.shape != left_states.shape:
-        raise ValueError("prediction states and reference gradients must share [Q,H] shape")
-    target = abs(
-        sample_handle.right_observation.overall_behavior_risk
-        - sample_handle.left_observation.overall_behavior_risk
-    )
-    score_only = abs(
-        sample_handle.right_observation.token_normalized_loss
-        - sample_handle.left_observation.token_normalized_loss
-    )
-    if not math.isfinite(target) or not math.isfinite(score_only):
-        raise ValueError("prediction target and score-only value must be finite")
-    observation = object.__new__(PredictionObservation)
+        raise ValueError("gradient collection is not bound to the selected prediction plan")
+    receipts = collection.receipts
+    if len(receipts) != len(plan.sample_handles):
+        raise ValueError("gradient collection must cover the exact prediction sample set")
+    receipt_by_token: dict[object, PredictionGradientReceipt] = {}
+    for receipt in receipts:
+        if (
+            not isinstance(receipt, PredictionGradientReceipt)
+            or receipt._authority is not _RECEIPT_AUTHORITY
+            or receipt.sample_handle._plan_token is not plan._plan_token
+            or receipt.sample_handle._sample_token in receipt_by_token
+        ):
+            raise ValueError("gradient collection contains invalid or duplicate receipts")
+        receipt_by_token[receipt.sample_handle._sample_token] = receipt
+    expected_tokens = {sample._sample_token for sample in plan.sample_handles}
+    if set(receipt_by_token) != expected_tokens:
+        raise ValueError("gradient collection does not match the exact prediction sample set")
+
+    observations: list[PredictionObservation] = []
+    for bound in plan._bound_samples:
+        receipt = receipt_by_token[bound.handle._sample_token]
+        start = bound.reference_observation.final_readout_states
+        end = bound.comparison_observation.final_readout_states
+        if receipt.reference_gradients.shape != start.shape or end.shape != start.shape:
+            raise ValueError("prediction states and gradients must share [Q,H] shape")
+        target = abs(
+            bound.comparison_observation.overall_behavior_risk
+            - bound.reference_observation.overall_behavior_risk
+        )
+        score_only = abs(
+            bound.comparison_observation.token_normalized_loss
+            - bound.reference_observation.token_normalized_loss
+        )
+        if not math.isfinite(target) or not math.isfinite(score_only):
+            raise ValueError("prediction target and score-only value must be finite")
+        observation = object.__new__(PredictionObservation)
+        for name, value in {
+            "sample_handle": bound.handle,
+            "reference_gradients": receipt.reference_gradients,
+            "start_states": start,
+            "end_states": end,
+            "prompt_difference_norm": bound.prompt_difference_norm,
+            "target_behavior_instability": float(target),
+            "score_only": float(score_only),
+            "_authority": _OBSERVATION_AUTHORITY,
+        }.items():
+            object.__setattr__(observation, name, value)
+        observations.append(observation)
+    evidence = object.__new__(ProductionPredictionEvidence)
     for name, value in {
-        "sample_handle": sample_handle,
-        "reference_gradients": gradient,
-        "target_behavior_instability": float(target),
-        "score_only": float(score_only),
-        "_authority": _OBSERVATION_AUTHORITY,
+        "prediction_plan": plan,
+        "selection_observations": tuple(
+            record for record in observations if record.role != "fully_heldout"
+        ),
+        "development_observations": tuple(
+            record for record in observations if record.role == "development"
+        ),
+        "_heldout_observations": tuple(
+            record for record in observations if record.role == "fully_heldout"
+        ),
+        "_evidence_token": object(),
+        "_authority": _EVIDENCE_AUTHORITY,
     }.items():
-        object.__setattr__(observation, name, value)
-    return observation
+        object.__setattr__(evidence, name, value)
+    if (
+        len(evidence.selection_observations) != 900
+        or len(evidence.development_observations) != 300
+        or len(evidence._heldout_observations) != 600
+    ):
+        raise ValueError("joined prediction evidence role counts are invalid")
+    return evidence
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -297,6 +511,34 @@ class RidgeSelectionCandidate:
     alpha: float
     mean_absolute_error: float
     standard_error: float
+
+
+def select_one_se_ridge_candidate(
+    candidates: Sequence[RidgeSelectionCandidate],
+) -> RidgeSelectionCandidate:
+    """Select the strongest regularization within the best model's one-SE band."""
+
+    records = tuple(candidates)
+    if not records:
+        raise ValueError("one-SE Ridge selection requires at least one candidate")
+    if len({candidate.alpha for candidate in records}) != len(records):
+        raise ValueError("one-SE Ridge candidates must have unique alphas")
+    if any(
+        not math.isfinite(candidate.alpha)
+        or candidate.alpha <= 0.0
+        or not math.isfinite(candidate.mean_absolute_error)
+        or candidate.mean_absolute_error < 0.0
+        or not math.isfinite(candidate.standard_error)
+        or candidate.standard_error < 0.0
+        for candidate in records
+    ):
+        raise ValueError("one-SE Ridge candidates must be finite and valid")
+    best = min(records, key=lambda candidate: (candidate.mean_absolute_error, -candidate.alpha))
+    threshold = best.mean_absolute_error + best.standard_error
+    eligible = [
+        candidate for candidate in records if candidate.mean_absolute_error <= threshold
+    ]
+    return max(eligible, key=lambda candidate: candidate.alpha)
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,6 +568,7 @@ class ProductionPredictorBundle:
     random_candidates: tuple[tuple[RidgeSelectionCandidate, ...], ...]
     training_sample_count: int
     cross_validation_folds: int
+    _evidence_token: object = field(repr=False, compare=False)
     _authority: object = field(repr=False, compare=False)
 
     def __init__(self) -> None:
@@ -335,19 +578,16 @@ class ProductionPredictorBundle:
 def fit_production_predictors(
     prediction_plan: ProductionPredictionPlan,
     subspace: CrossFittedProductionSubspace,
-    observations: Sequence[PredictionObservation],
+    evidence: ProductionPredictionEvidence,
 ) -> ProductionPredictorBundle:
     """Fit primary, norm-only, and every random baseline without heldout access."""
 
     _validate_prediction_plan(prediction_plan)
-    records = _validate_exact_observations(
-        prediction_plan,
-        observations,
-        prediction_plan.selection_sample_handles,
-        label="selection sample set",
-    )
+    _validate_prediction_evidence(evidence, prediction_plan)
+    records = evidence.selection_observations
     projector, second_moment, rank, tail_energy = _validated_subspace(
         subspace,
+        prediction_plan.analysis_plan,
         records,
     )
     primary_rows = _feature_rows(records, projector, tail_energy)
@@ -397,6 +637,7 @@ def fit_production_predictors(
         "random_candidates": tuple(random_candidates),
         "training_sample_count": len(records),
         "cross_validation_folds": PREDICTION_FOLDS,
+        "_evidence_token": evidence._evidence_token,
         "_authority": _BUNDLE_AUTHORITY,
     }
     for name, value in values.items():
@@ -435,31 +676,13 @@ class HeldoutPredictionResult:
     rows: tuple[HeldoutPredictionRow, ...]
 
 
-def evaluate_heldout_prediction(
+def _evaluate_heldout_prediction(
     bundle: ProductionPredictorBundle,
-    observations: Sequence[PredictionObservation],
-    *,
-    bootstrap_samples: int,
-    bootstrap_seed: int,
+    records: Sequence[PredictionObservation],
 ) -> HeldoutPredictionResult:
-    """Evaluate once on the exact 3 x 200 heldout pair/item panel."""
+    """Evaluate the exact 3 x 200 heldout panel inside the terminal capability."""
 
     _validate_bundle(bundle)
-    if (
-        isinstance(bootstrap_samples, bool)
-        or not isinstance(bootstrap_samples, Integral)
-        or int(bootstrap_samples) < 1
-    ):
-        raise ValueError("bootstrap_samples must be a positive integer")
-    if isinstance(bootstrap_seed, bool) or not isinstance(bootstrap_seed, Integral):
-        raise ValueError("bootstrap_seed must be an integer")
-    plan = bundle.prediction_plan
-    records = _validate_exact_observations(
-        plan,
-        observations,
-        plan.heldout_sample_handles,
-        label="heldout sample set",
-    )
     primary_rows = _feature_rows(
         records,
         bundle.primary_projector,
@@ -501,8 +724,8 @@ def evaluate_heldout_prediction(
     random_mae = statistics.fmean(row.random_error for row in rows)
     norm_reduction = None if norm_mae == 0.0 else 1.0 - primary_mae / norm_mae
     random_reduction = None if random_mae == 0.0 else 1.0 - primary_mae / random_mae
-    sample_count = int(bootstrap_samples)
-    seed = int(bootstrap_seed)
+    sample_count = PREDICTION_BOOTSTRAP_SAMPLES
+    seed = PREDICTION_BOOTSTRAP_SEED
     norm_improvement = two_way_cluster_bootstrap(
         [
             ClusterObservation(
@@ -530,6 +753,13 @@ def evaluate_heldout_prediction(
     if norm_reduction is None or random_reduction is None:
         decision: PredictionDecision = "INCONCLUSIVE"
     elif (
+        norm_reduction < PREDICTION_REDUCTION_THRESHOLD
+        or random_reduction < PREDICTION_REDUCTION_THRESHOLD
+        or norm_improvement.ci_high <= 0.0
+        or random_improvement.ci_high <= 0.0
+    ):
+        decision = "FALSIFIED"
+    elif (
         norm_reduction >= PREDICTION_REDUCTION_THRESHOLD
         and random_reduction >= PREDICTION_REDUCTION_THRESHOLD
         and norm_improvement.ci_low > 0.0
@@ -537,7 +767,7 @@ def evaluate_heldout_prediction(
     ):
         decision = "PASS"
     else:
-        decision = "FALSIFIED"
+        decision = "INCONCLUSIVE"
     return HeldoutPredictionResult(
         decision=decision,
         sample_count=len(rows),
@@ -579,18 +809,15 @@ class MatchedRecallThresholds:
 
 def calibrate_matched_recall_gate(
     bundle: ProductionPredictorBundle,
-    observations: Sequence[PredictionObservation],
+    evidence: ProductionPredictionEvidence,
 ) -> MatchedRecallThresholds:
     """Choose deterministic development cutoffs with identical true-accept recall."""
 
     _validate_bundle(bundle)
-    plan = bundle.prediction_plan
-    records = _validate_exact_observations(
-        plan,
-        observations,
-        plan.development_sample_handles,
-        label="development sample set",
-    )
+    _validate_prediction_evidence(evidence, bundle.prediction_plan)
+    if bundle._evidence_token is not evidence._evidence_token:
+        raise ValueError("development evidence is not bound to the fitted predictor bundle")
+    records = evidence.development_observations
     rows = _feature_rows(records, bundle.primary_projector, bundle.primary_tail_energy)
     pcl_scores = _predict(bundle.primary_model, rows)
     score_values = tuple(record.score_only for record in records)
@@ -629,12 +856,12 @@ class FalseAcceptGateResult:
     reduction_fraction: float | None
 
 
-def evaluate_false_accept_gate(
+def _evaluate_false_accept_gate(
     bundle: ProductionPredictorBundle,
     thresholds: MatchedRecallThresholds,
-    observations: Sequence[PredictionObservation],
+    records: Sequence[PredictionObservation],
 ) -> FalseAcceptGateResult:
-    """Apply development-frozen cutoffs once to fully-held-out records."""
+    """Apply development-frozen cutoffs inside the terminal capability."""
 
     _validate_bundle(bundle)
     if (
@@ -643,13 +870,6 @@ def evaluate_false_accept_gate(
         or thresholds._bundle_token is not bundle
     ):
         raise ValueError("heldout gate requires thresholds calibrated for this bundle")
-    plan = bundle.prediction_plan
-    records = _validate_exact_observations(
-        plan,
-        observations,
-        plan.heldout_sample_handles,
-        label="heldout sample set",
-    )
     rows = _feature_rows(records, bundle.primary_projector, bundle.primary_tail_energy)
     pcl_scores = _predict(bundle.primary_model, rows)
     score_values = tuple(record.score_only for record in records)
@@ -685,6 +905,42 @@ def evaluate_false_accept_gate(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProductionTerminalEvaluation:
+    """The only public outcome of consuming fully-held-out prediction evidence."""
+
+    prediction: HeldoutPredictionResult
+    false_accept_gate: FalseAcceptGateResult
+
+
+def evaluate_production_prediction_terminal(
+    bundle: ProductionPredictorBundle,
+    thresholds: MatchedRecallThresholds,
+    evidence: ProductionPredictionEvidence,
+) -> ProductionTerminalEvaluation:
+    """Consume heldout outcomes exactly once for both frozen terminal analyses."""
+
+    _validate_bundle(bundle)
+    _validate_prediction_evidence(evidence, bundle.prediction_plan)
+    if bundle._evidence_token is not evidence._evidence_token:
+        raise ValueError("heldout evidence is not bound to the fitted predictor bundle")
+    if (
+        not isinstance(thresholds, MatchedRecallThresholds)
+        or thresholds._authority is not _THRESHOLD_AUTHORITY
+        or thresholds._bundle_token is not bundle
+    ):
+        raise ValueError("heldout gate requires thresholds calibrated for this bundle")
+    lifecycle = bundle.prediction_plan._lifecycle
+    if lifecycle.terminal_evaluated:
+        raise RuntimeError("fully-held-out prediction evidence has already been consumed")
+    lifecycle.terminal_evaluated = True
+    records = evidence._heldout_observations
+    return ProductionTerminalEvaluation(
+        prediction=_evaluate_heldout_prediction(bundle, records),
+        false_accept_gate=_evaluate_false_accept_gate(bundle, thresholds, records),
+    )
+
+
 def _validate_prediction_plan(plan: ProductionPredictionPlan) -> None:
     if not isinstance(plan, ProductionPredictionPlan) or plan._authority is not _PLAN_AUTHORITY:
         raise ValueError("invalid production prediction plan")
@@ -698,40 +954,42 @@ def _validate_bundle(bundle: ProductionPredictorBundle) -> None:
         raise ValueError("invalid production predictor bundle")
 
 
-def _validate_exact_observations(
+def _validate_prediction_evidence(
+    evidence: ProductionPredictionEvidence,
     plan: ProductionPredictionPlan,
-    observations: Sequence[PredictionObservation],
-    expected: Sequence[PredictionSampleHandle],
-    *,
-    label: str,
-) -> tuple[PredictionObservation, ...]:
-    records = tuple(observations)
-    expected_records = tuple(expected)
-    expected_tokens = {sample._sample_token for sample in expected_records}
-    actual_tokens = {record.sample_handle._sample_token for record in records}
+) -> None:
     if (
-        len(records) != len(expected_records)
-        or len(actual_tokens) != len(records)
-        or actual_tokens != expected_tokens
+        not isinstance(evidence, ProductionPredictionEvidence)
+        or evidence._authority is not _EVIDENCE_AUTHORITY
+        or evidence.prediction_plan is not plan
+        or not plan._lifecycle.evidence_joined
     ):
-        raise ValueError(f"observations must match the exact {label}")
+        raise ValueError("prediction evidence is not bound to the selected plan")
+    all_records = (
+        *evidence.selection_observations,
+        *evidence._heldout_observations,
+    )
+    if len(all_records) != len(plan.sample_handles):
+        raise ValueError("prediction evidence does not cover the exact sample set")
+    expected_tokens = {sample._sample_token for sample in plan.sample_handles}
+    actual_tokens = {record.sample_handle._sample_token for record in all_records}
+    if actual_tokens != expected_tokens or len(actual_tokens) != len(all_records):
+        raise ValueError("prediction evidence sample binding is invalid")
     if any(
         not isinstance(record, PredictionObservation)
         or record._authority is not _OBSERVATION_AUTHORITY
         or record.sample_handle._plan_token is not plan._plan_token
-        for record in records
+        for record in all_records
     ):
-        raise ValueError(f"observations are not bound to the {label}")
-    by_token = {record.sample_handle._sample_token: record for record in records}
-    return tuple(by_token[sample._sample_token] for sample in expected_records)
+        raise ValueError("prediction evidence contains unauthorized observations")
 
 
 def _validated_subspace(
     subspace: CrossFittedProductionSubspace,
+    analysis_plan: ProductionAnalysisPlan,
     records: Sequence[PredictionObservation],
 ) -> tuple[NDArray[Any], NDArray[Any], int, float]:
-    if not isinstance(subspace, CrossFittedProductionSubspace):
-        raise TypeError("prediction requires a cross-fitted production subspace")
+    validate_cross_fitted_production_subspace(subspace, analysis_plan)
     hidden = int(records[0].reference_gradients.shape[1])
     if subspace.state_dimension != hidden or not 1 <= subspace.rank <= hidden:
         raise ValueError("subspace rank or hidden dimension is inconsistent")
@@ -761,14 +1019,8 @@ def _feature_rows(
 ) -> tuple[_FeatureRow, ...]:
     rows: list[_FeatureRow] = []
     for observation in observations:
-        start = np.asarray(
-            observation.sample_handle.left_observation.final_readout_states,
-            dtype=np.float64,
-        )
-        end = np.asarray(
-            observation.sample_handle.right_observation.final_readout_states,
-            dtype=np.float64,
-        )
+        start = np.asarray(observation.start_states, dtype=np.float64)
+        end = np.asarray(observation.end_states, dtype=np.float64)
         delta = end - start
         within_delta = delta @ projector
         outside_delta = delta - within_delta
@@ -778,7 +1030,7 @@ def _feature_rows(
             float(np.sum(gradient * outside_delta)),
             float(np.linalg.norm(start) / math.sqrt(start.shape[0])),
             float(np.linalg.norm(end) / math.sqrt(end.shape[0])),
-            observation.sample_handle.prompt_difference_norm,
+            observation.prompt_difference_norm,
             float(spectral_tail),
         )
         if not all(math.isfinite(value) for value in values):
@@ -833,12 +1085,7 @@ def _cross_validated_ridge(
                 standard_error=standard_error,
             )
         )
-    best = min(candidates, key=lambda candidate: candidate.mean_absolute_error)
-    threshold = best.mean_absolute_error + best.standard_error
-    selected = min(
-        (candidate for candidate in candidates if candidate.mean_absolute_error <= threshold),
-        key=lambda candidate: candidate.alpha,
-    )
+    selected = select_one_se_ridge_candidate(candidates)
     return _fit_ridge(rows, feature_names, selected.alpha), tuple(candidates)
 
 
