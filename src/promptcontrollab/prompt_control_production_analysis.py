@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from itertools import combinations, product
+from itertools import combinations
+from numbers import Integral
 from typing import Any, Literal
 
 import numpy as np
@@ -24,6 +25,7 @@ from promptcontrollab.prompt_control_hf import (
     QWEN_MODEL_ID,
 )
 from promptcontrollab.prompt_control_production_data import (
+    ProductionItem,
     ProductionManifest,
 )
 from promptcontrollab.prompt_control_statistics import (
@@ -59,9 +61,13 @@ _ANALYSIS_ROLES: tuple[AnalysisRole, ...] = (
 )
 _SUPPORTED_MODELS = {GRANITE_MODEL_ID, MINISTRAL_MODEL_ID, QWEN_MODEL_ID}
 _VERIFIED_RUN_AUTHORITY = object()
+_ANALYSIS_PLAN_AUTHORITY = object()
+_OBSERVATION_AUTHORITY = object()
+_IG_SAMPLE_AUTHORITY = object()
+_IG_RESULT_AUTHORITY = object()
 
 
-def _readonly_float_array(
+def _immutable_float_array(
     value: Any,
     *,
     name: str,
@@ -73,19 +79,97 @@ def _readonly_float_array(
         raise ValueError(f"{name} must have {dimensions} dimensions")
     if not np.issubdtype(array.dtype, np.floating):
         raise ValueError(f"{name} must use a floating dtype")
-    converted = np.array(array, dtype=dtype, copy=True)
+    converted = np.ascontiguousarray(array, dtype=dtype)
     if not np.isfinite(converted).all():
         raise ValueError(f"{name} must contain only finite values")
-    converted.setflags(write=False)
-    return converted
+    immutable = np.frombuffer(converted.tobytes(order="C"), dtype=converted.dtype).reshape(
+        converted.shape
+    )
+    if immutable.flags.writeable:  # pragma: no cover - bytes-backed arrays are read-only
+        raise RuntimeError(f"{name} immutable snapshot unexpectedly remained writable")
+    return immutable
 
 
-@dataclass(frozen=True, slots=True)
-class RunItemObservation:
-    """One state/readout/behavior observation for an actual trained run."""
+@dataclass(frozen=True, slots=True, init=False)
+class AnalysisItemHandle:
+    """A pre-execution, manifest-derived handle that cannot be renamed."""
 
-    item_id: str
+    item: ProductionItem
     role: AnalysisRole
+    ordinal: int
+    _plan_token: object = field(repr=False, compare=False)
+    _handle_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("analysis handles must be allocated by a production plan")
+
+    @property
+    def item_id(self) -> str:
+        return self.item.item_id
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class ProductionAnalysisPlan:
+    """The exact 500 analysis handles allocated before any model execution."""
+
+    manifest: ProductionManifest
+    handles: tuple[AnalysisItemHandle, ...]
+    _plan_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("analysis plans must be allocated from a manifest")
+
+    @property
+    def selection_handles(self) -> tuple[AnalysisItemHandle, ...]:
+        return tuple(handle for handle in self.handles if handle.role != "fully_heldout")
+
+    @property
+    def heldout_handles(self) -> tuple[AnalysisItemHandle, ...]:
+        return tuple(handle for handle in self.handles if handle.role == "fully_heldout")
+
+
+def build_analysis_plan(manifest: ProductionManifest) -> ProductionAnalysisPlan:
+    """Allocate private handles from the immutable manifest before execution."""
+
+    if not isinstance(manifest, ProductionManifest):
+        raise TypeError("analysis plan requires a verified ProductionManifest")
+    plan_token = object()
+    handles: list[AnalysisItemHandle] = []
+    ordinal = 0
+    for role in _ANALYSIS_ROLES:
+        for item in manifest.pools[role]:
+            handle = object.__new__(AnalysisItemHandle)
+            for name, value in {
+                "item": item,
+                "role": role,
+                "ordinal": ordinal,
+                "_plan_token": plan_token,
+                "_handle_token": object(),
+                "_authority": _ANALYSIS_PLAN_AUTHORITY,
+            }.items():
+                object.__setattr__(handle, name, value)
+            handles.append(handle)
+            ordinal += 1
+    plan = object.__new__(ProductionAnalysisPlan)
+    for name, value in {
+        "manifest": manifest,
+        "handles": tuple(handles),
+        "_plan_token": plan_token,
+        "_authority": _ANALYSIS_PLAN_AUTHORITY,
+    }.items():
+        object.__setattr__(plan, name, value)
+    if len(plan.selection_handles) != TOST_ITEMS or len(plan.heldout_handles) != 200:
+        raise ValueError("analysis plan role counts do not match the frozen protocol")
+    return plan
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class RunItemObservation:
+    """One controlled observation bound to a preallocated item handle."""
+
+    handle: AnalysisItemHandle
     token_normalized_loss: float
     readout_value: float
     final_readout_states: NDArray[Any]
@@ -93,44 +177,81 @@ class RunItemObservation:
     normalized_parseable: bool
     conditional_correctness: float | None
     overall_behavior_risk: float
+    _authority: object = field(repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.item_id, str) or not self.item_id.strip():
-            raise ValueError("item_id must be non-empty")
-        if self.role not in _ANALYSIS_ROLES:
-            raise ValueError("observation role is not a production analysis role")
-        numeric = (float(self.token_normalized_loss), float(self.readout_value))
-        if not all(math.isfinite(value) for value in numeric):
-            raise ValueError("loss and readout values must be finite")
-        if not isinstance(self.strict_parseable, bool) or not isinstance(
-            self.normalized_parseable, bool
-        ):
-            raise ValueError("parseability flags must be booleans")
-        if self.strict_parseable and not self.normalized_parseable:
-            raise ValueError("strict parseability implies normalized parseability")
-        conditional = self.conditional_correctness
-        if self.normalized_parseable:
-            if conditional is None or not math.isfinite(float(conditional)):
-                raise ValueError("conditional_correctness is required for a parseable answer")
-            if not 0.0 <= float(conditional) <= 1.0:
-                raise ValueError("conditional_correctness must lie in [0, 1]")
-        elif conditional is not None:
-            raise ValueError("conditional_correctness must be null for an unparseable answer")
-        risk = float(self.overall_behavior_risk)
-        if not math.isfinite(risk) or not 0.0 <= risk <= 1.0:
-            raise ValueError("overall_behavior_risk must lie in [0, 1]")
-        states = _readonly_float_array(
-            self.final_readout_states,
-            name="final_readout_states",
-            dimensions=2,
-        )
-        if states.shape[0] < 1 or states.shape[1] < 1:
-            raise ValueError("final_readout_states must contain positions and hidden units")
-        object.__setattr__(self, "token_normalized_loss", numeric[0])
-        object.__setattr__(self, "readout_value", numeric[1])
-        object.__setattr__(self, "conditional_correctness", conditional)
-        object.__setattr__(self, "overall_behavior_risk", risk)
-        object.__setattr__(self, "final_readout_states", states)
+    def __init__(self) -> None:
+        raise TypeError("run observations must be created by observe_run_item")
+
+    @property
+    def item_id(self) -> str:
+        return self.handle.item_id
+
+    @property
+    def role(self) -> AnalysisRole:
+        return self.handle.role
+
+
+def observe_run_item(
+    handle: AnalysisItemHandle,
+    *,
+    token_normalized_loss: float,
+    readout_value: float,
+    final_readout_states: Any,
+    strict_parseable: bool,
+    normalized_parseable: bool,
+    conditional_correctness: float | None,
+    overall_behavior_risk: float,
+) -> RunItemObservation:
+    """Create one immutable observation from its pre-execution handle."""
+
+    if not isinstance(handle, AnalysisItemHandle) or (
+        handle._authority is not _ANALYSIS_PLAN_AUTHORITY
+    ):
+        raise ValueError("run observation requires a valid analysis item handle")
+    numeric = (float(token_normalized_loss), float(readout_value))
+    if not all(math.isfinite(value) for value in numeric):
+        raise ValueError("loss and readout values must be finite")
+    if not isinstance(strict_parseable, bool) or not isinstance(normalized_parseable, bool):
+        raise ValueError("parseability flags must be booleans")
+    if strict_parseable and not normalized_parseable:
+        raise ValueError("strict parseability implies normalized parseability")
+    conditional = conditional_correctness
+    if normalized_parseable:
+        if conditional is None or not math.isfinite(float(conditional)):
+            raise ValueError("conditional_correctness is required for a parseable answer")
+        if not 0.0 <= float(conditional) <= 1.0:
+            raise ValueError("conditional_correctness must lie in [0, 1]")
+        conditional = float(conditional)
+    elif conditional is not None:
+        raise ValueError("conditional_correctness must be null for an unparseable answer")
+    risk = float(overall_behavior_risk)
+    if not math.isfinite(risk) or not 0.0 <= risk <= 1.0:
+        raise ValueError("overall_behavior_risk must lie in [0, 1]")
+    raw_states = np.asarray(final_readout_states)
+    if raw_states.dtype != np.float32:
+        raise ValueError("final_readout_states must use float32")
+    states = _immutable_float_array(
+        raw_states,
+        name="final_readout_states",
+        dimensions=2,
+    )
+    if states.shape[0] < 1 or states.shape[1] < 1:
+        raise ValueError("final_readout_states must contain positions and hidden units")
+    observation = object.__new__(RunItemObservation)
+    values: dict[str, Any] = {
+        "handle": handle,
+        "token_normalized_loss": numeric[0],
+        "readout_value": numeric[1],
+        "final_readout_states": states,
+        "strict_parseable": strict_parseable,
+        "normalized_parseable": normalized_parseable,
+        "conditional_correctness": conditional,
+        "overall_behavior_risk": risk,
+        "_authority": _OBSERVATION_AUTHORITY,
+    }
+    for name, value in values.items():
+        object.__setattr__(observation, name, value)
+    return observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +263,7 @@ class VerifiedProductionRun:
     seed: int
     prompt: NDArray[Any]
     all_observations: tuple[RunItemObservation, ...]
-    _manifest: ProductionManifest = field(repr=False, compare=False)
+    _plan: ProductionAnalysisPlan = field(repr=False, compare=False)
     _authority: object = field(repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -163,11 +284,15 @@ class VerifiedProductionRun:
 
     @property
     def manifest(self) -> ProductionManifest:
-        return self._manifest
+        return self._plan.manifest
+
+    @property
+    def plan(self) -> ProductionAnalysisPlan:
+        return self._plan
 
 
 def build_verified_run(
-    manifest: ProductionManifest,
+    plan: ProductionAnalysisPlan,
     *,
     model_id: str,
     seed: int,
@@ -176,44 +301,50 @@ def build_verified_run(
 ) -> VerifiedProductionRun:
     """Bind a run to the exact 500 analysis items of one production manifest."""
 
-    if not isinstance(manifest, ProductionManifest):
-        raise TypeError("production run requires a verified ProductionManifest")
+    if not isinstance(plan, ProductionAnalysisPlan) or (
+        plan._authority is not _ANALYSIS_PLAN_AUTHORITY
+    ):
+        raise TypeError("production run requires a verified ProductionAnalysisPlan")
+    manifest = plan.manifest
     if model_id not in _SUPPORTED_MODELS or model_id not in manifest.model_ids:
         raise ValueError("run model_id is outside the frozen production panel")
     if isinstance(seed, bool) or seed not in EXPANDED_SEEDS:
         raise ValueError("run seed is outside 2101-2116")
-    prompt_array = _readonly_float_array(prompt, name="prompt", dimensions=2)
-    if prompt_array.dtype != np.float32:
+    raw_prompt = np.asarray(prompt)
+    if raw_prompt.dtype != np.float32:
         raise ValueError("production prompt must use float32")
+    prompt_array = _immutable_float_array(raw_prompt, name="prompt", dimensions=2)
     if prompt_array.shape[0] != PRODUCTION_PROMPT_LENGTH:
         raise ValueError("production prompt length must equal eight")
 
-    expected: dict[str, AnalysisRole] = {
-        item.item_id: role for role in _ANALYSIS_ROLES for item in manifest.pools[role]
-    }
     records = tuple(observations)
-    if len(records) != len(expected) or {item.item_id for item in records} != set(expected):
+    expected_tokens = {handle._handle_token for handle in plan.handles}
+    actual_tokens = {record.handle._handle_token for record in records}
+    if len(records) != len(plan.handles) or actual_tokens != expected_tokens:
         raise ValueError("run observations must contain exactly the 500 analysis items")
-    if len({item.item_id for item in records}) != len(records):
-        raise ValueError("run observations contain duplicate item identities")
-    by_id = {item.item_id: item for item in records}
+    if len(actual_tokens) != len(records):
+        raise ValueError("run observations contain duplicate item handles")
+    if any(
+        record._authority is not _OBSERVATION_AUTHORITY
+        or record.handle._plan_token is not plan._plan_token
+        for record in records
+    ):
+        raise ValueError("run observations are not bound to the selected analysis plan")
+    by_token = {record.handle._handle_token: record for record in records}
     hidden_dimension = int(prompt_array.shape[1])
     ordered: list[RunItemObservation] = []
-    for role in _ANALYSIS_ROLES:
-        for manifest_item in manifest.pools[role]:
-            record = by_id[manifest_item.item_id]
-            if record.role != role:
-                raise ValueError("run observation role does not match the manifest pool")
-            if int(record.final_readout_states.shape[1]) != hidden_dimension:
-                raise ValueError("run state hidden size does not match the prompt")
-            ordered.append(record)
+    for handle in plan.handles:
+        record = by_token[handle._handle_token]
+        if int(record.final_readout_states.shape[1]) != hidden_dimension:
+            raise ValueError("run state hidden size does not match the prompt")
+        ordered.append(record)
     run = VerifiedProductionRun(
         model_id=model_id,
         task=manifest.task,
         seed=int(seed),
         prompt=prompt_array,
         all_observations=tuple(ordered),
-        _manifest=manifest,
+        _plan=plan,
         _authority=_VERIFIED_RUN_AUTHORITY,
     )
     if len(run.selection_observations) != TOST_ITEMS or len(run.heldout_observations) != 200:
@@ -246,19 +377,24 @@ class ProductionPairSelection:
 
 
 def select_production_run_pairs(
-    manifest: ProductionManifest,
+    plan: ProductionAnalysisPlan,
     runs: list[VerifiedProductionRun] | tuple[VerifiedProductionRun, ...],
 ) -> ProductionPairSelection:
     """Run the frozen 300-item TOST on every real unordered run pair."""
 
+    if not isinstance(plan, ProductionAnalysisPlan) or (
+        plan._authority is not _ANALYSIS_PLAN_AUTHORITY
+    ):
+        raise TypeError("pair selection requires a verified ProductionAnalysisPlan")
+    manifest = plan.manifest
     records = tuple(runs)
     seeds = tuple(sorted(run.seed for run in records))
     if seeds not in {STAGE_ONE_SEEDS, EXPANDED_SEEDS}:
         raise ValueError("runs must cover one complete frozen stage seed set")
     if len(set(seeds)) != len(seeds):
         raise ValueError("production run seeds must be unique")
-    if any(run.manifest is not manifest for run in records):
-        raise ValueError("every run must be bound to the selected manifest")
+    if any(run.plan is not plan for run in records):
+        raise ValueError("every run must be bound to the selected analysis plan")
     model_ids = {run.model_id for run in records}
     tasks = {run.task for run in records}
     if len(model_ids) != 1 or tasks != {manifest.task}:
@@ -305,28 +441,64 @@ def select_production_run_pairs(
     )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class CalibrationDeltaObservation:
     """One token-position state delta from one declared calibration draw."""
 
+    handle: AnalysisItemHandle
     draw_id: int
-    item_id: str
     position_index: int
     delta: NDArray[Any]
+    _authority: object = field(repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        if isinstance(self.draw_id, bool) or not 0 <= int(self.draw_id) < 32:
-            raise ValueError("draw_id must be an integer in [0, 31]")
-        if not isinstance(self.item_id, str) or not self.item_id.strip():
-            raise ValueError("calibration item_id must be non-empty")
-        if isinstance(self.position_index, bool) or int(self.position_index) < 0:
-            raise ValueError("position_index must be a non-negative integer")
-        delta = _readonly_float_array(self.delta, name="calibration delta", dimensions=1)
-        if delta.shape[0] < 1:
-            raise ValueError("calibration delta hidden dimension must be positive")
-        object.__setattr__(self, "draw_id", int(self.draw_id))
-        object.__setattr__(self, "position_index", int(self.position_index))
-        object.__setattr__(self, "delta", delta)
+    def __init__(self) -> None:
+        raise TypeError("calibration deltas must be created by observe_calibration_delta")
+
+    @property
+    def item_id(self) -> str:
+        return self.handle.item_id
+
+
+def observe_calibration_delta(
+    handle: AnalysisItemHandle,
+    *,
+    draw_id: int,
+    position_index: int,
+    delta: Any,
+) -> CalibrationDeltaObservation:
+    """Bind one state delta to a calibration-core handle and strict integer indices."""
+
+    if not isinstance(handle, AnalysisItemHandle) or handle.role != "calibration_core":
+        raise ValueError("calibration delta handle must belong to calibration_core")
+    if isinstance(draw_id, bool) or not isinstance(draw_id, Integral):
+        raise ValueError("draw_id must be an integer in [0, 31]")
+    if not 0 <= int(draw_id) < CALIBRATION_RANDOM_DRAWS:
+        raise ValueError("draw_id must be an integer in [0, 31]")
+    if isinstance(position_index, bool) or not isinstance(position_index, Integral):
+        raise ValueError("position_index must be a non-negative integer")
+    if int(position_index) < 0:
+        raise ValueError("position_index must be a non-negative integer")
+    raw_delta = np.asarray(delta)
+    if raw_delta.dtype != np.float32:
+        raise ValueError("calibration delta must use float32")
+    immutable_delta = _immutable_float_array(
+        raw_delta,
+        name="calibration delta",
+        dimensions=1,
+    )
+    if immutable_delta.shape[0] < 1:
+        raise ValueError("calibration delta hidden dimension must be positive")
+    observation = object.__new__(CalibrationDeltaObservation)
+    values: dict[str, Any] = {
+        "handle": handle,
+        "draw_id": int(draw_id),
+        "position_index": int(position_index),
+        "delta": immutable_delta,
+        "_authority": _OBSERVATION_AUTHORITY,
+    }
+    for name, value in values.items():
+        object.__setattr__(observation, name, value)
+    return observation
 
 
 class StreamingUncenteredMoment:
@@ -358,9 +530,12 @@ class StreamingUncenteredMoment:
     def second_moment(self) -> NDArray[np.float64]:
         if self._count < 1:
             raise ValueError("cannot finalize an empty streaming moment")
-        result = np.array(self._sum / self._count, copy=True)
-        result.setflags(write=False)
-        return result
+        return _immutable_float_array(
+            self._sum / self._count,
+            name="second_moment",
+            dimensions=2,
+            dtype=np.float64,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,56 +544,119 @@ class UncenteredMomentResult:
     observation_count: int
     draw_item_pair_count: int
     state_dimension: int
+    weighting: Literal["token_position_equal_weight"]
+    update_block_size: int
+    matrix_update_count: int
 
 
 def fit_streaming_uncentered_moment(
-    manifest: ProductionManifest,
-    observations: list[CalibrationDeltaObservation] | tuple[CalibrationDeltaObservation, ...],
+    plan: ProductionAnalysisPlan,
+    observations: Iterable[CalibrationDeltaObservation],
     *,
     hidden_dimension: int,
+    update_block_size: int = 256,
 ) -> UncenteredMomentResult:
-    """Validate the 32 x 168 calibration design and stream its token deltas."""
+    """Consume canonical draw/item/position order with O(H^2 + block*H) memory.
 
-    if not isinstance(manifest, ProductionManifest):
-        raise TypeError("streaming moment requires a verified ProductionManifest")
-    core_ids = {item.item_id for item in manifest.pools["calibration_core"]}
-    if len(core_ids) != CALIBRATION_CORE_ITEMS:
+    Each token position receives equal weight.  The caller must yield records in
+    draw-major, manifest-item-major, position-major order; this permits complete
+    design validation without retaining O(number-of-token-observations) metadata.
+    """
+
+    if not isinstance(plan, ProductionAnalysisPlan):
+        raise TypeError("streaming moment requires a verified ProductionAnalysisPlan")
+    if isinstance(update_block_size, bool) or update_block_size < 1:
+        raise ValueError("update_block_size must be a positive integer")
+    core_handles = tuple(handle for handle in plan.handles if handle.role == "calibration_core")
+    if len(core_handles) != CALIBRATION_CORE_ITEMS:
         raise ValueError("manifest must contain 168 calibration_core items")
-    grouped_positions: dict[tuple[int, str], set[int]] = {}
     accumulator = StreamingUncenteredMoment(hidden_dimension)
-    for observation in observations:
-        if not isinstance(observation, CalibrationDeltaObservation):
+    buffer: list[NDArray[Any]] = []
+    matrix_updates = 0
+    expected_position_counts: list[int | None] = [None] * CALIBRATION_CORE_ITEMS
+    observations_seen = 0
+
+    def flush() -> None:
+        nonlocal matrix_updates
+        if buffer:
+            accumulator.update(np.stack(buffer, axis=0))
+            buffer.clear()
+            matrix_updates += 1
+
+    def validate_observation(observation: object) -> CalibrationDeltaObservation:
+        if not isinstance(observation, CalibrationDeltaObservation) or (
+            observation._authority is not _OBSERVATION_AUTHORITY
+        ):
             raise TypeError("calibration observations must use the declared record type")
-        if observation.item_id not in core_ids:
+        if observation.handle._plan_token is not plan._plan_token:
+            raise ValueError("moment observations must be bound to the selected plan")
+        if observation.handle.role != "calibration_core":
             raise ValueError("moment observations must belong to calibration_core")
         if int(observation.delta.shape[0]) != hidden_dimension:
             raise ValueError("calibration delta hidden dimension is inconsistent")
-        key = (observation.draw_id, observation.item_id)
-        positions = grouped_positions.setdefault(key, set())
-        if observation.position_index in positions:
-            raise ValueError("duplicate calibration token-position observation")
-        positions.add(observation.position_index)
-        accumulator.update(observation.delta)
-    expected_pairs = set(product(range(CALIBRATION_RANDOM_DRAWS), core_ids))
-    if set(grouped_positions) != expected_pairs:
+        return observation
+
+    iterator = iter(observations)
+    try:
+        pending: CalibrationDeltaObservation | None = validate_observation(next(iterator))
+    except StopIteration as error:
+        raise ValueError("moment requires exactly 32 draws x 168 calibration-core items") from error
+    for draw_id in range(CALIBRATION_RANDOM_DRAWS):
+        for item_index, expected_handle in enumerate(core_handles):
+            position = 0
+            while (
+                pending is not None
+                and pending.draw_id == draw_id
+                and pending.handle._handle_token is expected_handle._handle_token
+            ):
+                if pending.position_index != position:
+                    raise ValueError(
+                        "moment observations must use canonical draw/item/position order"
+                    )
+                buffer.append(pending.delta)
+                observations_seen += 1
+                position += 1
+                if len(buffer) >= update_block_size:
+                    flush()
+                try:
+                    pending = validate_observation(next(iterator))
+                except StopIteration:
+                    pending = None
+            if position == 0:
+                raise ValueError("moment requires exactly 32 draws x 168 calibration-core items")
+            expected_count = expected_position_counts[item_index]
+            if expected_count is None:
+                expected_position_counts[item_index] = position
+            elif position != expected_count:
+                raise ValueError(
+                    "all calibration draws for an item must use the same scored position set"
+                )
+            if pending is not None:
+                next_item_index = item_index + 1
+                next_draw = draw_id
+                if next_item_index == CALIBRATION_CORE_ITEMS:
+                    next_item_index = 0
+                    next_draw += 1
+                if next_draw < CALIBRATION_RANDOM_DRAWS and (
+                    pending.draw_id != next_draw
+                    or pending.handle._handle_token
+                    is not core_handles[next_item_index]._handle_token
+                ):
+                    raise ValueError(
+                        "moment observations must use canonical draw/item/position order"
+                    )
+
+    flush()
+    if pending is not None:
         raise ValueError("moment requires exactly 32 draws x 168 calibration-core items")
-    for positions in grouped_positions.values():
-        if positions != set(range(len(positions))):
-            raise ValueError("calibration token positions must be contiguous from zero")
-    for item_id in core_ids:
-        position_sets = {
-            tuple(sorted(grouped_positions[(draw_id, item_id)]))
-            for draw_id in range(CALIBRATION_RANDOM_DRAWS)
-        }
-        if len(position_sets) != 1:
-            raise ValueError(
-                "all calibration draws for an item must use the same scored position set"
-            )
     return UncenteredMomentResult(
         second_moment=accumulator.second_moment(),
-        observation_count=accumulator.observation_count,
-        draw_item_pair_count=len(grouped_positions),
+        observation_count=observations_seen,
+        draw_item_pair_count=CALIBRATION_RANDOM_DRAWS * CALIBRATION_CORE_ITEMS,
         state_dimension=int(hidden_dimension),
+        weighting="token_position_equal_weight",
+        update_block_size=int(update_block_size),
+        matrix_update_count=matrix_updates,
     )
 
 
@@ -430,9 +668,71 @@ class PositionIntegratedEffect:
     reconstructed_effect: float
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
+class IGSampleHandle:
+    """A predeclared pair/item/readout coordinate for one IG computation."""
+
+    pair_id: str
+    item_handle: AnalysisItemHandle
+    readout_view: Literal["multi_position", "pre_answer"]
+    _sample_token: object = field(repr=False, compare=False)
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("IG sample handles must be predeclared")
+
+    @property
+    def sample_id(self) -> str:
+        return f"{self.pair_id}:{self.item_handle.item_id}:{self.readout_view}"
+
+
+def declare_ig_samples(
+    plan: ProductionAnalysisPlan,
+    coordinates: Iterable[tuple[str, str, Literal["multi_position", "pre_answer"]]],
+) -> tuple[IGSampleHandle, ...]:
+    """Predeclare the exact sample set before evaluating any IG outcome."""
+
+    if not isinstance(plan, ProductionAnalysisPlan):
+        raise TypeError("IG samples require a verified ProductionAnalysisPlan")
+    by_id = {handle.item_id: handle for handle in plan.handles}
+    declared: list[IGSampleHandle] = []
+    seen: set[tuple[str, str, str]] = set()
+    for pair_id, item_id, readout_view in coordinates:
+        parts = pair_id.split("-")
+        if len(parts) != 2 or not all(part.isdecimal() for part in parts):
+            raise ValueError("IG pair_id must name two frozen training seeds")
+        left_seed, right_seed = (int(part) for part in parts)
+        if left_seed not in EXPANDED_SEEDS or right_seed not in EXPANDED_SEEDS:
+            raise ValueError("IG pair seeds are outside the frozen seed panel")
+        if left_seed >= right_seed:
+            raise ValueError("IG pair_id must use ascending distinct seeds")
+        handle = by_id.get(item_id)
+        if handle is None:
+            raise ValueError("IG item_id is outside the production analysis plan")
+        if readout_view not in {"multi_position", "pre_answer"}:
+            raise ValueError("IG readout_view is unsupported")
+        key = (pair_id, item_id, readout_view)
+        if key in seen:
+            raise ValueError("IG sample coordinates must be unique")
+        seen.add(key)
+        sample = object.__new__(IGSampleHandle)
+        for name, value in {
+            "pair_id": pair_id,
+            "item_handle": handle,
+            "readout_view": readout_view,
+            "_sample_token": object(),
+            "_authority": _IG_SAMPLE_AUTHORITY,
+        }.items():
+            object.__setattr__(sample, name, value)
+        declared.append(sample)
+    if not declared:
+        raise ValueError("IG sample declaration must be non-empty")
+    return tuple(declared)
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class MultiPositionIGResult:
-    sample_id: str
+    sample_handle: IGSampleHandle
     true_effect: float
     within_effect: float
     outside_effect: float
@@ -446,6 +746,14 @@ class MultiPositionIGResult:
     tokenwise: tuple[PositionIntegratedEffect, ...]
     cumulative_within_effects: tuple[float, ...]
     cumulative_outside_effects: tuple[float, ...]
+    _authority: object = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise TypeError("IG results can only be created by the production integrator")
+
+    @property
+    def sample_id(self) -> str:
+        return self.sample_handle.sample_id
 
 
 ReadoutAndGradient = Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]]
@@ -467,7 +775,7 @@ def _validated_readout(
 
 def integrate_multi_position_effect(
     *,
-    sample_id: str,
+    sample_handle: IGSampleHandle,
     start_states: Any,
     end_states: Any,
     projector: Any,
@@ -475,15 +783,17 @@ def integrate_multi_position_effect(
 ) -> MultiPositionIGResult:
     """Decompose a final-state straight path using each position's own delta."""
 
-    if not isinstance(sample_id, str) or not sample_id.strip():
-        raise ValueError("IG sample_id must be non-empty")
-    start = _readonly_float_array(
+    if not isinstance(sample_handle, IGSampleHandle) or (
+        sample_handle._authority is not _IG_SAMPLE_AUTHORITY
+    ):
+        raise ValueError("IG integration requires a predeclared sample handle")
+    start = _immutable_float_array(
         start_states,
         name="start_states",
         dimensions=2,
         dtype=np.float64,
     )
-    end = _readonly_float_array(
+    end = _immutable_float_array(
         end_states,
         name="end_states",
         dimensions=2,
@@ -505,13 +815,19 @@ def integrate_multi_position_effect(
     start_value, _ = _validated_readout(readout_and_gradient, start)
     end_value, _ = _validated_readout(readout_and_gradient, end)
     true_effect = end_value - start_value
+    if not math.isfinite(true_effect):
+        raise ValueError("IG endpoint difference is non-finite")
     absolute_tolerance = 1e-6 * max(1.0, abs(start_value), abs(end_value))
     allowed = (
         absolute_tolerance
         if abs(true_effect) <= absolute_tolerance
         else IG_RELATIVE_REMAINDER_LIMIT * abs(true_effect)
     )
+    if not math.isfinite(absolute_tolerance) or not math.isfinite(allowed):
+        raise ValueError("IG reconstruction tolerance is non-finite")
     delta = end - start
+    if not np.isfinite(delta).all():
+        raise ValueError("IG state delta is non-finite")
     within_delta = delta @ projection
     outside_delta = delta - within_delta
     last_result: MultiPositionIGResult | None = None
@@ -528,12 +844,22 @@ def integrate_multi_position_effect(
             _, gradient = _validated_readout(readout_and_gradient, point)
             within_values[:, node_index] = np.sum(gradient * within_delta, axis=1)
             outside_values[:, node_index] = np.sum(gradient * outside_delta, axis=1)
+        if not np.isfinite(within_values).all() or not np.isfinite(outside_values).all():
+            raise ValueError("IG path integrands are non-finite")
         position_within = within_values @ quadrature_weights
         position_outside = outside_values @ quadrature_weights
         within_effect = float(position_within.sum())
         outside_effect = float(position_outside.sum())
         remainder = float(true_effect - within_effect - outside_effect)
         relative_error = abs(remainder) / max(abs(true_effect), absolute_tolerance)
+        derived_scalars = (
+            within_effect,
+            outside_effect,
+            remainder,
+            relative_error,
+        )
+        if not all(math.isfinite(value) for value in derived_scalars):
+            raise ValueError("IG integrated effects are non-finite")
         tokenwise = tuple(
             PositionIntegratedEffect(
                 position_index=index,
@@ -547,8 +873,10 @@ def integrate_multi_position_effect(
         cumulative_outside = tuple(float(value) for value in np.cumsum(position_outside))
         passed = abs(remainder) <= allowed
         reason = "reconstruction_passed" if passed else f"reconstruction_failed_at_order_{order}"
-        last_result = MultiPositionIGResult(
-            sample_id=sample_id,
+        if not all(math.isfinite(value) for value in (*cumulative_within, *cumulative_outside)):
+            raise ValueError("IG cumulative effects are non-finite")
+        last_result = _make_ig_result(
+            sample_handle=sample_handle,
             true_effect=true_effect,
             within_effect=within_effect,
             outside_effect=outside_effect,
@@ -570,6 +898,14 @@ def integrate_multi_position_effect(
     return last_result
 
 
+def _make_ig_result(**values: Any) -> MultiPositionIGResult:
+    result = object.__new__(MultiPositionIGResult)
+    for name, value in values.items():
+        object.__setattr__(result, name, value)
+    object.__setattr__(result, "_authority", _IG_RESULT_AUTHORITY)
+    return result
+
+
 @dataclass(frozen=True, slots=True)
 class IGQualitySummary:
     sample_count: int
@@ -581,15 +917,30 @@ class IGQualitySummary:
 
 def evaluate_ig_quality(
     results: list[MultiPositionIGResult] | tuple[MultiPositionIGResult, ...],
+    *,
+    expected_samples: list[IGSampleHandle] | tuple[IGSampleHandle, ...],
 ) -> IGQualitySummary:
     """Require the frozen one-percent reconstruction bound in 99% of samples."""
 
     records = tuple(results)
-    if not records:
+    expected = tuple(expected_samples)
+    if not records or not expected:
         raise ValueError("IG quality evaluation requires non-empty results")
-    sample_ids = tuple(result.sample_id for result in records)
-    if len(set(sample_ids)) != len(sample_ids):
-        raise ValueError("IG quality results contain duplicate sample identities")
+    if any(
+        not isinstance(sample, IGSampleHandle) or sample._authority is not _IG_SAMPLE_AUTHORITY
+        for sample in expected
+    ):
+        raise ValueError("IG quality expected_samples contain an invalid handle")
+    expected_tokens = {sample._sample_token for sample in expected}
+    actual_tokens = {result.sample_handle._sample_token for result in records}
+    if len(expected_tokens) != len(expected):
+        raise ValueError("IG quality expected_samples contain duplicate handles")
+    if len(actual_tokens) != len(records):
+        raise ValueError("IG quality results contain duplicate sample handles")
+    if actual_tokens != expected_tokens:
+        raise ValueError("IG quality results do not match the predeclared sample set")
+    if any(result._authority is not _IG_RESULT_AUTHORITY for result in records):
+        raise ValueError("IG quality results were not created by the production integrator")
     passing = sum(int(result.passed) for result in records)
     fraction = passing / len(records)
     return IGQualitySummary(
@@ -633,8 +984,18 @@ def evaluate_single_position_sensitivity(
     single = tuple(single_position_results)
     if not primary or len(primary) != len(single):
         raise ValueError("sensitivity results must be equally sized and non-empty")
-    primary_by_id = {result.sample_id: result for result in primary}
-    single_by_id = {result.sample_id: result for result in single}
+
+    def coordinate(result: MultiPositionIGResult) -> tuple[str, str]:
+        return (result.sample_handle.pair_id, result.sample_handle.item_handle.item_id)
+
+    if any(result._authority is not _IG_RESULT_AUTHORITY for result in (*primary, *single)):
+        raise ValueError("sensitivity results must come from the production integrator")
+    if any(result.sample_handle.readout_view != "multi_position" for result in primary):
+        raise ValueError("primary sensitivity results must use multi_position readouts")
+    if any(result.sample_handle.readout_view != "pre_answer" for result in single):
+        raise ValueError("single-position sensitivity results must use pre_answer readouts")
+    primary_by_id = {coordinate(result): result for result in primary}
+    single_by_id = {coordinate(result): result for result in single}
     if len(primary_by_id) != len(primary) or len(single_by_id) != len(single):
         raise ValueError("sensitivity results contain duplicate sample identities")
     if set(primary_by_id) != set(single_by_id):

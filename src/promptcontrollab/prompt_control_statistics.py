@@ -57,27 +57,33 @@ def paired_token_normalized_tost(
     count = len(baseline)
     if count != len(candidate) or count != len(token_counts) or count < 2:
         return _ineligible_tost(count, "Paired inputs must have equal length of at least two.")
-    if (
-        not math.isfinite(margin_paired_sd)
-        or margin_paired_sd <= 0
-        or not 0 < confidence_level < 1
-    ):
+    if not math.isfinite(margin_paired_sd) or margin_paired_sd <= 0 or not 0 < confidence_level < 1:
         return _ineligible_tost(count, "TOST margin and confidence level are invalid.")
     normalized: list[float] = []
     for base, cand, tokens in zip(baseline, candidate, token_counts, strict=True):
         values = (float(base), float(cand), float(tokens))
         if not all(math.isfinite(value) for value in values) or values[2] <= 0:
             return _ineligible_tost(count, "Paired values must be finite and tokens positive.")
-        normalized.append((values[1] - values[0]) / values[2])
-    paired_sd = statistics.stdev(normalized)
+        difference = (values[1] - values[0]) / values[2]
+        if not math.isfinite(difference):
+            return _ineligible_tost(count, "Paired loss differences must remain finite.")
+        normalized.append(difference)
+    try:
+        paired_sd = statistics.stdev(normalized)
+        mean_difference = statistics.fmean(normalized)
+    except (ArithmeticError, AttributeError, statistics.StatisticsError):
+        return _ineligible_tost(count, "Paired summary statistics are numerically invalid.")
     if not math.isfinite(paired_sd) or paired_sd <= 0:
         return _ineligible_tost(count, "Paired variance is degenerate.")
-    mean_difference = statistics.fmean(normalized)
+    if not math.isfinite(mean_difference):
+        return _ineligible_tost(count, "Paired mean difference is non-finite.")
     critical = _student_t_quantile((1.0 + confidence_level) / 2.0, count - 1)
     half_width = critical * paired_sd / math.sqrt(count)
     ci_low = mean_difference - half_width
     ci_high = mean_difference + half_width
     margin = margin_paired_sd * paired_sd
+    if not all(math.isfinite(value) for value in (half_width, ci_low, ci_high, margin)):
+        return _ineligible_tost(count, "Paired confidence bounds are non-finite.")
     equivalent = ci_low > -margin and ci_high < margin
     return PairedTOSTResult(
         eligible=True,
@@ -269,9 +275,7 @@ class StandardizedRidgeModel:
             import numpy as np
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError("NumPy is required for Ridge prediction") from exc
-        standardized = (matrix - np.asarray(self.feature_means)) / np.asarray(
-            self.feature_scales
-        )
+        standardized = (matrix - np.asarray(self.feature_means)) / np.asarray(self.feature_scales)
         values = self.intercept + _safe_matmul(
             standardized,
             np.asarray(self.coefficients),
@@ -296,16 +300,14 @@ def fit_standardized_ridge(
         or any(name not in RIDGE_FEATURE_SCHEMA for name in names)
     ):
         raise ValueError(
-            "Every declared Ridge feature must be a unique member of "
-            f"{RIDGE_FEATURE_SCHEMA}"
+            f"Every declared Ridge feature must be a unique member of {RIDGE_FEATURE_SCHEMA}"
         )
     matrix = _feature_matrix(rows, names)
     if len(rows) != len(targets) or not rows:
         raise ValueError("Ridge rows and targets must be equally sized and non-empty")
     alpha_value = float(alpha)
     alpha_allowed = any(
-        math.isclose(alpha_value, item, rel_tol=0.0, abs_tol=1e-12)
-        for item in RIDGE_ALPHA_GRID
+        math.isclose(alpha_value, item, rel_tol=0.0, abs_tol=1e-12) for item in RIDGE_ALPHA_GRID
     )
     if not alpha_allowed:
         raise ValueError(f"Ridge alpha must come from the alpha grid {RIDGE_ALPHA_GRID}")
