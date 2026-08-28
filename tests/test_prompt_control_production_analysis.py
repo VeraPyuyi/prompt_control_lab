@@ -234,6 +234,29 @@ def test_streaming_uncentered_moment_uses_shared_hidden_dimension() -> None:
         )
 
 
+def test_streaming_moment_requires_the_same_positions_for_all_draws_of_an_item() -> None:
+    manifest = _manifest()
+    observations: list[CalibrationDeltaObservation] = []
+    for draw in range(32):
+        for item in manifest.pools["calibration_core"]:
+            positions = (0,) if draw == 0 and item.item_id.endswith("000") else (0, 1)
+            for position in positions:
+                observations.append(
+                    CalibrationDeltaObservation(
+                        draw_id=draw,
+                        item_id=item.item_id,
+                        position_index=position,
+                        delta=np.asarray([1.0, float(position)], dtype=np.float32),
+                    )
+                )
+    with pytest.raises(ValueError, match="same scored position set"):
+        fit_streaming_uncentered_moment(
+            manifest,
+            observations,
+            hidden_dimension=2,
+        )
+
+
 def _quadratic_readout(states: np.ndarray) -> tuple[float, np.ndarray]:
     values = np.asarray(states, dtype=np.float64)
     return float(0.5 * np.square(values).sum()), values.copy()
@@ -300,6 +323,27 @@ def test_multi_position_ig_near_zero_and_failed_reconstruction_are_fail_closed()
     assert failed.passed is False
     assert failed.order == 64
     assert failed.reason == "reconstruction_failed_at_order_64"
+
+
+def test_ig_absolute_tolerance_applies_only_when_the_true_effect_is_near_zero() -> None:
+    start = np.zeros((1, 1), dtype=np.float64)
+    end = np.ones((1, 1), dtype=np.float64)
+
+    def five_percent_mismatch(states: np.ndarray) -> tuple[float, np.ndarray]:
+        value = float(states[0, 0] * 1e-5)
+        return value, np.asarray([[0.95e-5]], dtype=np.float64)
+
+    result = integrate_multi_position_effect(
+        sample_id="not-near-zero",
+        start_states=start,
+        end_states=end,
+        projector=np.eye(1),
+        readout_and_gradient=five_percent_mismatch,
+    )
+    assert result.true_effect == pytest.approx(1e-5)
+    assert result.relative_reconstruction_error == pytest.approx(0.05)
+    assert result.passed is False
+    assert result.order == 64
 
 
 def test_ig_quality_requires_at_least_99_percent() -> None:

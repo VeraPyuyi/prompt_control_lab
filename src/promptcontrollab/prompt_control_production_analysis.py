@@ -405,6 +405,15 @@ def fit_streaming_uncentered_moment(
     for positions in grouped_positions.values():
         if positions != set(range(len(positions))):
             raise ValueError("calibration token positions must be contiguous from zero")
+    for item_id in core_ids:
+        position_sets = {
+            tuple(sorted(grouped_positions[(draw_id, item_id)]))
+            for draw_id in range(CALIBRATION_RANDOM_DRAWS)
+        }
+        if len(position_sets) != 1:
+            raise ValueError(
+                "all calibration draws for an item must use the same scored position set"
+            )
     return UncenteredMomentResult(
         second_moment=accumulator.second_moment(),
         observation_count=accumulator.observation_count,
@@ -496,9 +505,11 @@ def integrate_multi_position_effect(
     start_value, _ = _validated_readout(readout_and_gradient, start)
     end_value, _ = _validated_readout(readout_and_gradient, end)
     true_effect = end_value - start_value
-    allowed = max(
-        IG_RELATIVE_REMAINDER_LIMIT * abs(true_effect),
-        1e-6 * max(1.0, abs(start_value), abs(end_value)),
+    absolute_tolerance = 1e-6 * max(1.0, abs(start_value), abs(end_value))
+    allowed = (
+        absolute_tolerance
+        if abs(true_effect) <= absolute_tolerance
+        else IG_RELATIVE_REMAINDER_LIMIT * abs(true_effect)
     )
     delta = end - start
     within_delta = delta @ projection
@@ -522,7 +533,7 @@ def integrate_multi_position_effect(
         within_effect = float(position_within.sum())
         outside_effect = float(position_outside.sum())
         remainder = float(true_effect - within_effect - outside_effect)
-        relative_error = abs(remainder) / max(abs(true_effect), allowed)
+        relative_error = abs(remainder) / max(abs(true_effect), absolute_tolerance)
         tokenwise = tuple(
             PositionIntegratedEffect(
                 position_index=index,
