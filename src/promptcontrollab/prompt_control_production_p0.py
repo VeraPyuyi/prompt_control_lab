@@ -394,6 +394,10 @@ class ProductionP0Adapter:
             id(module): getattr(module, "gradient_checkpointing", missing)
             for module in managed_modules
         }
+        function_snapshot = {
+            id(module): getattr(module, "_gradient_checkpointing_func", missing)
+            for module in managed_modules
+        }
         already_enabled = any(
             value is not missing and bool(value) for value in flag_snapshot.values()
         )
@@ -431,6 +435,12 @@ class ProductionP0Adapter:
                             delattr(module, "gradient_checkpointing")
                     else:
                         module.gradient_checkpointing = original_flag
+                    original_function = function_snapshot[id(module)]
+                    if original_function is missing:
+                        if hasattr(module, "_gradient_checkpointing_func"):
+                            delattr(module, "_gradient_checkpointing_func")
+                    else:
+                        module._gradient_checkpointing_func = original_function
 
     def forward(
         self,

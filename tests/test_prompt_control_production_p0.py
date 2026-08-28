@@ -520,6 +520,7 @@ def test_qwen_uses_selective_hooks_and_scoped_gradient_checkpointing() -> None:
     assert model.model.checkpoint_enable_calls == 1
     assert model.model.checkpoint_disable_calls == 1
     assert model.model.gradient_checkpointing is False
+    assert model.model._gradient_checkpointing_func is None
     assert model.model.training is False
     assert len(result.layer_summaries) == 4
     assert any(layer.forward_count > 1 for layer in model.model.layers)
@@ -544,6 +545,7 @@ def test_qwen_checkpoint_scope_restores_flags_and_eval_state_after_exception() -
         )
 
     assert model.model.gradient_checkpointing is False
+    assert model.model._gradient_checkpointing_func is None
     assert model.model.training is False
     assert all(layer.training is False for layer in model.model.layers)
     assert all(layer.dropout.training is False for layer in model.model.layers)
@@ -566,6 +568,35 @@ def test_qwen_checkpointing_fails_closed_without_hf_checkpoint_callable() -> Non
         )
     assert model.model.gradient_checkpointing is False
     assert model.model.training is False
+
+
+def test_qwen_checkpoint_scope_restores_absent_or_existing_callable_identity() -> None:
+    absent_production, absent_model, absent_prompt = _production_adapter(
+        qwen=True,
+        checkpointing=True,
+    )
+    del absent_model.model._gradient_checkpointing_func
+    absent_production.forward(
+        _batch(),
+        absent_prompt,
+        readout=ReadoutSpec.gold_log_likelihood(),
+    )
+    assert not hasattr(absent_model.model, "_gradient_checkpointing_func")
+
+    existing_production, existing_model, existing_prompt = _production_adapter(
+        qwen=True,
+        checkpointing=True,
+    )
+    def original_callable(function: Any, *args: Any) -> Any:
+        return function(*args)
+
+    existing_model.model._gradient_checkpointing_func = original_callable
+    existing_production.forward(
+        _batch(),
+        existing_prompt,
+        readout=ReadoutSpec.gold_log_likelihood(),
+    )
+    assert existing_model.model._gradient_checkpointing_func is original_callable
 
 
 def test_production_requires_bf16_weights_but_keeps_prompt_fp32() -> None:
