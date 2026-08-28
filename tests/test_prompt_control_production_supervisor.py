@@ -351,3 +351,122 @@ def test_runner_dispatches_internal_production_worker_without_public_outputs(
     assert result["lifecycle_status"] == "PREEMPTED"
     assert result["outputs"] == []
     assert not out_dir.exists()
+
+
+def test_training_supervisor_launches_p0_complete_required_workers_as_new_stage(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_production_executor import (
+        ProductionEvidenceStore,
+    )
+    from promptcontrollab.prompt_control_production_supervisor import (
+        ProductionTrainingSupervisorDependencies,
+        ProductionWorkerOutcome,
+        run_production_training_supervisor,
+    )
+
+    spec = _spec(tmp_path)
+    store = ProductionEvidenceStore(spec.evidence_dir)
+    store.initialize(spec.protocol_dict())
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="required_p0_complete",
+        phase="P0_REQUIRED_COMPLETE",
+    )
+    launches: list[tuple[str, str]] = []
+    acquire_count = 0
+
+    def acquire(requested: int, preferred: tuple[int, ...]) -> tuple[_Lease, ...]:
+        nonlocal acquire_count
+        acquire_count += 1
+        assert not preferred
+        if acquire_count == 1:
+            return tuple(_Lease(index + 1) for index in range(requested))
+        raise TimeoutError("conditional unavailable")
+
+    result = run_production_training_supervisor(
+        spec,
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        dependencies=ProductionTrainingSupervisorDependencies(
+            acquire_leases=acquire,
+            inspect_worker=lambda model_id: None,
+            run_worker=lambda launch: (
+                launches.append((launch.model_id, launch.stage))
+                or ProductionWorkerOutcome.complete(launch.model_id)
+            ),
+            merge_worker_evidence=lambda outcomes: {
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+                "conditional_status": "QUEUED",
+                "reason": "required_training_complete_analysis_not_started",
+            },
+        ),
+    )
+
+    assert result.required_terminal is True
+    assert launches == [(GRANITE, "TRAINING"), (MINISTRAL, "TRAINING")]
+
+
+def test_runner_advances_internal_worker_from_p0_to_training(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_production_training import (
+        ProductionTrainingWorkerResult,
+    )
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "prompt_control_iclr27_minimal_production.yaml"
+    )
+    spec_path = tmp_path / "experiment.yaml"
+    spec_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    spec = runner.load_prompt_control_spec(spec_path)
+    assert spec.evidence_dir is not None
+    evidence = spec.evidence_dir.resolve(strict=False)
+    shard = evidence / "model_shards" / "granite"
+    for name, value in {
+        "CUDA_VISIBLE_DEVICES": "1",
+        "PCL_PRODUCTION_ASSET_DIR": str(evidence.parent / "assets"),
+        "PCL_PRODUCTION_DEFER_OUTPUTS": "1",
+        "PCL_PRODUCTION_EVIDENCE_DIR": str(shard),
+        "PCL_PRODUCTION_GPU_INDEX": "1",
+        "PCL_PRODUCTION_WORKER_MODEL_ID": GRANITE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(runner, "_production_store_phase", lambda path: "P0_COMPLETE")
+    calls: list[tuple[str, Path, object]] = []
+
+    def execute(
+        spec: object,
+        *,
+        model_id: str,
+        evidence_dir: Path,
+        dependencies: object,
+    ) -> ProductionTrainingWorkerResult:
+        del spec
+        calls.append((model_id, evidence_dir, dependencies))
+        return ProductionTrainingWorkerResult(
+            model_id=model_id,
+            lifecycle_status="COMPLETE",
+            scientific_status="INCONCLUSIVE",
+            reason="training_complete",
+            completed_runs=16,
+            expanded_cells=(),
+        )
+
+    monkeypatch.setattr(runner, "execute_production_training_worker", execute)
+    dependency = object()
+    result = runner.run_prompt_control_diagnosis(
+        spec_path,
+        tmp_path / "out",
+        production_training_dependencies=dependency,
+    )
+
+    assert calls == [(GRANITE, shard, dependency)]
+    assert result["lifecycle_status"] == "COMPLETE"
+    assert result["outputs"] == []

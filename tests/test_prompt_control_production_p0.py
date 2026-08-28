@@ -447,6 +447,22 @@ def test_gold_prediction_positions_and_target_ids_are_exactly_aligned() -> None:
     assert all(summary.finite for summary in result.layer_summaries)
 
 
+def test_observation_forward_returns_states_without_building_gradient_graph() -> None:
+    production, _model, prompt = _production_adapter()
+    batch = _batch(answer_tokens=(51, 52, 53))
+
+    result = production.observe(
+        batch,
+        prompt,
+        readout=ReadoutSpec.gold_log_likelihood(),
+    )
+
+    assert result.final_readout_states.shape == (3, 7)
+    assert result.prompt_gradient.abs().sum().item() == 0
+    assert result.readout_state_gradients.abs().sum().item() == 0
+    assert result.first_layer_gradient.abs().sum().item() == 0
+
+
 @pytest.mark.parametrize(
     "bad_shape",
     [

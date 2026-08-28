@@ -63,10 +63,17 @@ _MODEL_IDS = (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS)
 
 
 class ProductionSpec(Protocol):
-    schema: str
-    execution_mode: str
-    experiment_id: str
-    protocol_groups: Mapping[str, JsonDict]
+    @property
+    def schema(self) -> str: ...
+
+    @property
+    def execution_mode(self) -> str: ...
+
+    @property
+    def experiment_id(self) -> str: ...
+
+    @property
+    def protocol_groups(self) -> Mapping[str, JsonDict]: ...
 
     def protocol_dict(self) -> JsonDict: ...
 
@@ -182,6 +189,7 @@ class ProductionEvidenceStore:
         self.tensor_shards_dir = root / "tensor_shards"
         self.runs_dir = root / "runs"
         self.status_path = root / "production_status.json"
+        self._records_cache: tuple[JsonDict, ...] | None = None
 
     @classmethod
     def open(cls, root: Path) -> ProductionEvidenceStore:
@@ -279,6 +287,8 @@ class ProductionEvidenceStore:
         )
 
     def read_records(self) -> tuple[JsonDict, ...]:
+        if self._records_cache is not None:
+            return self._records_cache
         records: list[JsonDict] = []
         seen: set[tuple[str, ...]] = set()
         if not self.records_path.exists():
@@ -303,27 +313,54 @@ class ProductionEvidenceStore:
                 raise ValueError("production evidence contains a duplicate record coordinate")
             seen.add(coordinate)
             records.append(record)
-        return tuple(records)
+        self._records_cache = tuple(records)
+        return self._records_cache
 
     def append_unique_record(
         self,
         coordinate: Sequence[str],
         record: Mapping[str, object],
     ) -> None:
-        normalized_coordinate = _normalize_coordinate(coordinate)
-        normalized = _json_object(record)
-        normalized["record_coordinate"] = list(normalized_coordinate)
-        existing = {_record_coordinate(row): row for row in self.read_records()}
-        prior = existing.get(normalized_coordinate)
-        if prior is not None:
-            if prior != normalized:
-                raise ValueError("production record coordinate already has different evidence")
+        self.append_unique_records(((coordinate, record),))
+
+    def append_unique_records(
+        self,
+        rows: Sequence[tuple[Sequence[str], Mapping[str, object]]],
+    ) -> None:
+        """Append one validated batch with a single durable file synchronization."""
+
+        existing_records = self.read_records()
+        existing = {_record_coordinate(row): row for row in existing_records}
+        additions: list[JsonDict] = []
+        for coordinate, record in rows:
+            normalized_coordinate = _normalize_coordinate(coordinate)
+            normalized = _json_object(record)
+            normalized["record_coordinate"] = list(normalized_coordinate)
+            prior = existing.get(normalized_coordinate)
+            if prior is not None:
+                if prior != normalized:
+                    raise ValueError(
+                        "production record coordinate already has different evidence"
+                    )
+                continue
+            existing[normalized_coordinate] = normalized
+            additions.append(normalized)
+        if not additions:
             return
-        payload = json.dumps(normalized, ensure_ascii=False, allow_nan=False, sort_keys=True)
         with self.records_path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(payload + "\n")
+            for normalized in additions:
+                stream.write(
+                    json.dumps(
+                        normalized,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
             stream.flush()
             os.fsync(stream.fileno())
+        self._records_cache = (*existing_records, *additions)
 
 
 def execute_production_p0_worker(

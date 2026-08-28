@@ -793,6 +793,23 @@ class ProductionP0Adapter:
             compute_gradients=True,
         )
 
+    def observe(
+        self,
+        batch: SupervisedBatch,
+        soft_prompt: Any,
+        *,
+        readout: ReadoutSpec,
+    ) -> ProductionForwardResult:
+        """Measure the production state and readout without retaining gradients."""
+
+        return self._forward_impl(
+            batch,
+            soft_prompt,
+            readout=readout,
+            intervention=None,
+            compute_gradients=False,
+        )
+
     def _forward_impl(
         self,
         batch: SupervisedBatch,
