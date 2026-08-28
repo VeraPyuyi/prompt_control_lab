@@ -345,6 +345,7 @@ _V3_FROZEN_GROUP_VALUES: dict[str, dict[str, object]] = {
         "required_tasks": ("ECQA", "MATH-500"),
         "numerical_p0_items_per_required_model_task": 32,
         "numerical_p0_required_passes_per_required_model_task": 32,
+        "numerical_p0_prompt_seed": 2101,
         "heldout_factorial_items": 128,
         "arms": ("baseline", "direct_only", "propagated_only", "both"),
         "direct_definition": "final_readout_state_intervention",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
@@ -30,6 +31,7 @@ from promptcontrollab.prompt_control_production_data import (
     dataset_requests,
     load_production_source_rows,
     pre_heldout_selection_views,
+    read_production_manifest,
     tost_selection_view,
 )
 
@@ -220,6 +222,18 @@ def test_manifest_has_exact_disjoint_pools_reproducible_ids_and_derived_views() 
     assert len({item.item_id for item in all_items}) == 692
     assert {item.stratum for item in all_items} == set("ABCDE")
     assert all(item.item_id.endswith(f":{item.source.row_index:06d}") for item in all_items)
+
+
+def test_production_manifest_round_trips_as_canonical_worker_asset(tmp_path: Path) -> None:
+    sources = ProductionSourceRows(
+        optimization=_ecqa_rows(192, split="train"),
+        analysis=[*_ecqa_rows(250, split="validation"), *_ecqa_rows(250, split="test")],
+    )
+    manifest = build_production_manifest("ecqa", sources, _tokenizers())
+    path = tmp_path / "ecqa.json"
+    manifest.write(path)
+
+    assert read_production_manifest(path) == manifest
 
 
 def test_filtering_is_intersection_first_and_fails_closed_without_exact_counts() -> None:

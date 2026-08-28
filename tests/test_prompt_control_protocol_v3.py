@@ -168,6 +168,7 @@ routing:
   required_tasks: ECQA, MATH-500
   numerical_p0_items_per_required_model_task: 32
   numerical_p0_required_passes_per_required_model_task: 32
+  numerical_p0_prompt_seed: 2101
   heldout_factorial_items: 128
   arms: baseline, direct_only, propagated_only, both
   direct_definition: final_readout_state_intervention
@@ -298,10 +299,13 @@ def test_v3_example_loads_exact_panel_groups_and_boundaries() -> None:
     assert normalized["scientific_boundary"]["results_declared"] is False
 
 
-def test_v3_execution_fails_before_legacy_evidence_or_output_paths(
+def test_v3_execution_dispatches_production_supervisor_before_legacy_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_production_supervisor import (
+        ProductionSupervisorResult,
+    )
 
     spec_path = tmp_path / "v3.yaml"
     _write_v3(spec_path)
@@ -316,10 +320,34 @@ def test_v3_execution_fails_before_legacy_evidence_or_output_paths(
     monkeypatch.setattr(runner, "_inspect_production_evidence", unexpected_legacy_call)
     monkeypatch.setattr(runner, "write_prompt_control_outputs", unexpected_legacy_call)
     monkeypatch.setattr(runner, "scan_prompt_control_outputs", unexpected_legacy_call)
+    monkeypatch.setattr(
+        runner,
+        "run_production_p0_supervisor",
+        lambda spec, *, spec_path, out_dir, dependencies: ProductionSupervisorResult(
+            required_terminal=False,
+            conditional_terminal=False,
+            lifecycle_status="QUEUED",
+            scientific_status="INCONCLUSIVE",
+            conditional_status="QUEUED",
+            reason="required_p0_waiting_for_shared_capacity",
+        ),
+    )
 
-    with pytest.raises(RuntimeError, match="production_training executor is not configured"):
-        runner.run_prompt_control_diagnosis(spec_path, out_dir)
+    dependency = object()
+    summary = runner.run_prompt_control_diagnosis(
+        spec_path,
+        out_dir,
+        production_supervisor_dependencies=dependency,
+    )
 
+    assert summary == {
+        "status": "QUEUED",
+        "lifecycle_status": "QUEUED",
+        "scientific_status": "INCONCLUSIVE",
+        "scientific_validation": False,
+        "reason": "required_p0_waiting_for_shared_capacity",
+        "outputs": [],
+    }
     assert legacy_calls == []
     assert not out_dir.exists() or not any(out_dir.iterdir())
 
@@ -418,6 +446,7 @@ def test_v3_normalization_preserves_every_frozen_group_value(tmp_path: Path) -> 
     assert groups["routing"]["heldout_factorial_items"] == 128
     assert groups["routing"]["numerical_p0_items_per_required_model_task"] == 32
     assert groups["routing"]["numerical_p0_required_passes_per_required_model_task"] == 32
+    assert groups["routing"]["numerical_p0_prompt_seed"] == 2101
     assert groups["routing"]["direct_definition"] == "final_readout_state_intervention"
     assert groups["routing"]["propagated_definition"] == (
         "first_layer_full_position_tensor_intervention"
@@ -545,6 +574,11 @@ def test_v3_rejects_unknown_or_missing_fields_at_each_supported_level(
             "numerical_p0_required_passes_per_required_model_task: 32",
             "numerical_p0_required_passes_per_required_model_task: 31",
             "routing.numerical_p0_required_passes_per_required_model_task",
+        ),
+        (
+            "numerical_p0_prompt_seed: 2101",
+            "numerical_p0_prompt_seed: 2102",
+            "routing.numerical_p0_prompt_seed",
         ),
         (
             "eligible_pair_selection: first_eligible_lexicographic",

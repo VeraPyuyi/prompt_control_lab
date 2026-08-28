@@ -36,6 +36,17 @@ from promptcontrollab.prompt_control_pilot_executor import (
     resolve_pilot_worker_context,
     summarize_internal_evidence,
 )
+from promptcontrollab.prompt_control_production_executor import (
+    ProductionEvidenceStore,
+    ProductionP0Dependencies,
+    build_default_production_p0_dependencies,
+    execute_production_p0_worker,
+)
+from promptcontrollab.prompt_control_production_supervisor import (
+    ProductionSupervisorDependencies,
+    resolve_production_worker_context,
+    run_production_p0_supervisor,
+)
 from promptcontrollab.prompt_control_reporting import (
     scan_prompt_control_outputs,
     write_prompt_control_outputs,
@@ -543,12 +554,59 @@ def run_prompt_control_diagnosis(
     *,
     pilot_dependencies: PilotExecutionDependencies | object | None = None,
     shared_supervisor_dependencies: SharedSupervisorDependencies | object | None = None,
+    production_p0_dependencies: ProductionP0Dependencies | object | None = None,
+    production_supervisor_dependencies: ProductionSupervisorDependencies
+    | object
+    | None = None,
 ) -> JsonDict:
     """Run the paper entrypoint, degrading safely when production evidence is absent."""
 
     spec = load_prompt_control_spec(spec_path)
     if spec.schema == PROMPT_CONTROL_SPEC_V3:
-        raise RuntimeError("production_training executor is not configured")
+        worker_context = resolve_production_worker_context(spec)
+        if worker_context is not None:
+            dependencies = (
+                build_default_production_p0_dependencies(spec)
+                if production_p0_dependencies is None
+                else cast(ProductionP0Dependencies, production_p0_dependencies)
+            )
+            result = execute_production_p0_worker(
+                spec,
+                model_id=worker_context.model_id,
+                evidence_dir=worker_context.evidence_dir,
+                dependencies=dependencies,
+            )
+            return {
+                "status": result.lifecycle_status,
+                "lifecycle_status": result.lifecycle_status,
+                "scientific_status": result.scientific_status,
+                "scientific_validation": False,
+                "reason": result.reason,
+                "outputs": [],
+            }
+        supervisor = run_production_p0_supervisor(
+            spec,
+            spec_path=spec_path,
+            out_dir=out_dir,
+            dependencies=(
+                None
+                if production_supervisor_dependencies is None
+                else cast(
+                    ProductionSupervisorDependencies,
+                    production_supervisor_dependencies,
+                )
+            ),
+        )
+        if not supervisor.required_terminal:
+            return {
+                "status": supervisor.lifecycle_status,
+                "lifecycle_status": supervisor.lifecycle_status,
+                "scientific_status": supervisor.scientific_status,
+                "scientific_validation": False,
+                "reason": supervisor.reason,
+                "outputs": [],
+            }
+        return _publish_production_p0_outputs(spec, out_dir)
     if spec.execution_mode in {"pilot_smoke", "pilot_training"}:
         worker_context = resolve_pilot_worker_context(spec)
         if worker_context is None and _uses_shared_capacity(spec):
@@ -660,6 +718,43 @@ def _publish_pilot_outputs(
     claim = documents["claim_check"]
     return {
         "status": str(claim["status"]),
+        "scientific_validation": False,
+        "reason": str(claim["reason"]),
+        "outputs": [path.name for path in written],
+    }
+
+
+def _publish_production_p0_outputs(
+    spec: PromptControlExperimentSpec,
+    out_dir: Path,
+) -> JsonDict:
+    if spec.evidence_dir is None:
+        raise ValueError("production publication requires evidence_dir")
+    try:
+        store = ProductionEvidenceStore.open(spec.evidence_dir)
+        status = store.read_status()
+        if status["lifecycle_status"] != "COMPLETE":
+            raise ValueError("required production P0 is not terminal")
+        scientific = PromptControlStatus(str(status["scientific_status"]))
+        reason = str(status["reason"])
+        raw_record_count = len(store.read_records())
+    except (KeyError, OSError, TypeError, ValueError):
+        scientific = PromptControlStatus.INVALID
+        reason = "Production P0 evidence failed closed consistency validation."
+        raw_record_count = 0
+    documents = _build_documents(
+        spec,
+        status=scientific,
+        reason=reason,
+        raw_record_count=raw_record_count,
+    )
+    written = write_prompt_control_outputs(out_dir, documents)
+    scan_prompt_control_outputs(written)
+    claim = documents["claim_check"]
+    return {
+        "status": str(claim["status"]),
+        "lifecycle_status": "COMPLETE",
+        "scientific_status": str(claim["status"]),
         "scientific_validation": False,
         "reason": str(claim["reason"]),
         "outputs": [path.name for path in written],

@@ -7,6 +7,7 @@ are separate so changing them cannot silently change the compatibility Pilot.
 
 from __future__ import annotations
 
+import json
 import random
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -193,6 +194,57 @@ class ProductionManifest:
 
 
 ProductionDataManifest = ProductionManifest
+
+
+def read_production_manifest(path: Path) -> ProductionManifest:
+    """Load one exact manifest previously emitted by :meth:`ProductionManifest.write`."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("production manifest is unreadable") from exc
+    if not isinstance(payload, Mapping):
+        raise ValueError("production manifest must be a JSON object")
+    try:
+        requests = tuple(
+            DatasetRequest(
+                dataset_id=request["dataset_id"],
+                split=request["split"],
+                role=request["role"],
+                configuration=request["configuration"],
+            )
+            for request in payload["source_requests"]
+        )
+        pools = {
+            name: tuple(
+                ProductionItem(
+                    item_id=item["item_id"],
+                    task=item["task"],
+                    source=SourceCoordinate(**item["source"]),
+                    prompt=item["prompt"],
+                    gold=item["gold"],
+                    canonical_answer=item["canonical_answer"],
+                    stratum=item["stratum"],
+                )
+                for item in items
+            )
+            for name, items in payload["pools"].items()
+        }
+        generation = GenerationProtocol(**payload["generation"])
+        manifest = ProductionManifest(
+            task=payload["task"],
+            split_seed=payload["split_seed"],
+            source_requests=requests,
+            pools=pools,
+            exclusions=payload["exclusions"],
+            generation=generation,
+            model_ids=tuple(payload["model_ids"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("production manifest fields are invalid") from exc
+    if manifest.to_dict() != payload:
+        raise ValueError("production manifest is not a canonical frozen manifest")
+    return manifest
 
 
 def dataset_requests(task: str) -> tuple[DatasetRequest, ...]:
