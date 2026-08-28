@@ -15,6 +15,8 @@ from typing import Any, Literal
 
 from promptcontrollab.optional import require_module
 from promptcontrollab.prompt_control_hf import (
+    GRANITE_MODEL_ID,
+    MINISTRAL_MODEL_ID,
     QWEN_MODEL_ID,
     ReadoutSpec,
     SupervisedBatch,
@@ -79,6 +81,9 @@ class P0PathCheck:
     path: InterventionPath
     scale: float
     perturbation_norm: float
+    effective_positive_displacement_norm: float
+    effective_negative_displacement_norm: float
+    effective_central_displacement_norm: float
     identity_max_error: float
     noop_max_error: float
     positive_readout_delta: float
@@ -92,9 +97,23 @@ class P0PathCheck:
 
 
 @dataclass(frozen=True)
+class EffectiveCentralDisplacement:
+    """Actual model-dtype positive, negative, and central state displacements."""
+
+    positive: Any
+    negative: Any
+    central: Any
+    predicted_change: float
+
+
+@dataclass(frozen=True)
 class P0ItemResult:
     """Fail-closed P0 result with direct and routing validity separated."""
 
+    item_id: str
+    model_id: str
+    task_id: str
+    scale: float
     direct: P0PathCheck
     propagated: P0PathCheck
     finite_signals: bool
@@ -110,6 +129,9 @@ class P0ItemResult:
 class RequiredTaskP0Result:
     """All-or-none required model-task P0 aggregation."""
 
+    model_id: str
+    task_id: str
+    scale: float
     item_count: int
     expected_items: int
     direct_pass_count: int
@@ -128,11 +150,15 @@ def _validate_pointwise_linear_head(head: Any) -> Any:
         raise ValueError("production output head must expose a two-dimensional weight")
     if not torch.is_floating_point(weight):
         raise ValueError("production output head weight must use an unquantized floating dtype")
+    if bool(weight.requires_grad):
+        raise ValueError("production output head must remain frozen during diagnostic readout")
     bias = getattr(head, "bias", None)
     if bias is not None and (
         getattr(bias, "ndim", None) != 1 or int(bias.shape[0]) != int(weight.shape[0])
     ):
         raise ValueError("production output head bias does not match its vocabulary dimension")
+    if bias is not None and bool(bias.requires_grad):
+        raise ValueError("production output head bias must remain frozen during diagnostic readout")
     return head
 
 
@@ -140,13 +166,79 @@ def _validate_production_bf16_contract(whitebox: WhiteBoxAdapter) -> None:
     """Require one unquantized BF16 parameter set without trusting ``model.dtype``."""
 
     torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+    model = whitebox.model
+    if any(
+        bool(getattr(model, marker, False))
+        for marker in ("is_quantized", "is_loaded_in_4bit", "is_loaded_in_8bit")
+    ):
+        raise ValueError("production model declares a quantized loading state")
+    if any(
+        getattr(model, marker, None) is not None
+        for marker in ("quantizer", "hf_quantizer", "quantization_method")
+    ):
+        raise ValueError("production model exposes a quantized model controller")
+    configs = [getattr(model, "config", None)]
+    root_config = configs[0]
+    if root_config is not None:
+        configs.append(getattr(root_config, "text_config", None))
+    if any(
+        config is not None and getattr(config, "quantization_config", None) is not None
+        for config in configs
+    ):
+        raise ValueError("production model config declares quantized weights")
+
+    quantized_class_markers = (
+        "linear8bit",
+        "linear4bit",
+        "quantlinear",
+        "awqlinear",
+        "gptqlinear",
+        "bnblinear",
+        "compressedtensor",
+    )
+    for module_name, module in model.named_modules():
+        class_name = type(module).__name__.casefold()
+        if any(marker in class_name for marker in quantized_class_markers):
+            raise ValueError(
+                "production model contains a known quantized module: "
+                f"{module_name or '<root>'} ({type(module).__name__})"
+            )
+        if bool(getattr(module, "is_quantized", False)) or getattr(
+            module,
+            "quant_state",
+            None,
+        ) is not None:
+            raise ValueError(
+                "production model contains a quantized module marker: "
+                f"{module_name or '<root>'}"
+            )
+
+    packed_buffer_names = {
+        "qweight",
+        "qzeros",
+        "packed_qweight",
+        "packed_weight",
+        "weight_packed",
+    }
     try:
-        named_parameters = whitebox.model.named_parameters(
+        named_buffers = model.named_buffers(recurse=True, remove_duplicate=False)
+    except TypeError:  # pragma: no cover - torch>=2.1 has remove_duplicate
+        named_buffers = model.named_buffers(recurse=True)
+    seen_buffers: set[int] = set()
+    for name, buffer in named_buffers:
+        if id(buffer) in seen_buffers:
+            continue
+        seen_buffers.add(id(buffer))
+        if name.rsplit(".", 1)[-1].casefold() in packed_buffer_names:
+            raise ValueError(f"production model contains packed quantization buffer {name!r}")
+
+    try:
+        named_parameters = model.named_parameters(
             recurse=True,
             remove_duplicate=False,
         )
     except TypeError:  # pragma: no cover - torch>=2.1 has remove_duplicate
-        named_parameters = whitebox.model.named_parameters(recurse=True)
+        named_parameters = model.named_parameters(recurse=True)
     seen_parameters: set[int] = set()
     parameter_count = 0
     for name, parameter in named_parameters:
@@ -185,6 +277,10 @@ def _validate_projection_inputs(
 ) -> tuple[Any, Any, Any, Any | None]:
     torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
     linear_head = _validate_pointwise_linear_head(head)
+    if linear_head.weight.dtype is not torch.bfloat16 or (
+        linear_head.bias is not None and linear_head.bias.dtype is not torch.bfloat16
+    ):
+        raise ValueError("chunked production output projection requires a BF16 frozen head")
     if getattr(hidden, "ndim", None) != 2:
         raise ValueError("production readout states must have shape [positions, hidden_size]")
     if int(hidden.shape[1]) != int(linear_head.weight.shape[1]):
@@ -216,10 +312,10 @@ def chunked_fp32_gold_log_likelihood(
     chunk_size: int,
     logits_scaling: float,
 ) -> tuple[Any, Any]:
-    """Return mean gold log-likelihood without materializing full FP32 logits."""
+    """Return mean gold LL with chunk-recomputed hidden-state gradients."""
 
     torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
-    hidden_fp32, linear_head, weight, bias = _validate_projection_inputs(
+    hidden_fp32, _linear_head, weight, bias = _validate_projection_inputs(
         hidden,
         head,
         target_ids,
@@ -227,36 +323,111 @@ def chunked_fp32_gold_log_likelihood(
         logits_scaling=logits_scaling,
     )
     target_ids = target_ids.to(device=weight.device)
-    target_weight = weight.index_select(0, target_ids).to(dtype=torch.float32)
-    gold_logits = (hidden_fp32 * target_weight).sum(dim=-1)
-    if bias is not None:
-        gold_logits = gold_logits + bias.index_select(0, target_ids).to(dtype=torch.float32)
-    gold_logits = gold_logits / float(logits_scaling)
-
-    running_logsumexp: Any | None = None
-    vocab_size = int(linear_head.weight.shape[0])
-    for start in range(0, vocab_size, int(chunk_size)):
-        stop = min(start + int(chunk_size), vocab_size)
-        weight_chunk = weight[start:stop].to(dtype=torch.float32)
-        bias_chunk = None
-        if bias is not None:
-            bias_chunk = bias[start:stop].to(dtype=torch.float32)
-        logits_chunk = torch.nn.functional.linear(hidden_fp32, weight_chunk, bias_chunk)
-        logits_chunk = logits_chunk / float(logits_scaling)
-        if not torch.isfinite(logits_chunk).all():
-            raise ValueError("chunked FP32 output projection produced non-finite logits")
-        chunk_logsumexp = torch.logsumexp(logits_chunk, dim=-1)
-        running_logsumexp = (
-            chunk_logsumexp
-            if running_logsumexp is None
-            else torch.logaddexp(running_logsumexp, chunk_logsumexp)
-        )
-    if running_logsumexp is None:
-        raise ValueError("production output vocabulary cannot be empty")
-    token_log_probabilities = gold_logits - running_logsumexp
+    token_log_probabilities = _chunked_gold_log_probs_with_recomputation(
+        torch,
+        hidden_fp32,
+        weight,
+        bias,
+        target_ids,
+        chunk_size=int(chunk_size),
+        logits_scaling=float(logits_scaling),
+    )
     if not torch.isfinite(token_log_probabilities).all():
         raise ValueError("gold log-likelihood contains non-finite values")
     return token_log_probabilities.mean(), token_log_probabilities
+
+
+def _chunked_gold_log_probs_with_recomputation(
+    torch: Any,
+    hidden_fp32: Any,
+    weight: Any,
+    bias: Any | None,
+    target_ids: Any,
+    *,
+    chunk_size: int,
+    logits_scaling: float,
+) -> Any:
+    """Custom autograd that retains no vocabulary-sized FP32 tensor."""
+
+    class _ChunkedGoldLogProb(torch.autograd.Function):  # type: ignore[misc]
+        @staticmethod
+        def forward(
+            ctx: Any,
+            hidden: Any,
+            frozen_weight: Any,
+            frozen_bias: Any | None,
+            targets: Any,
+            chunk: int,
+            scaling: float,
+        ) -> Any:
+            selected_weight = frozen_weight.index_select(0, targets).to(dtype=torch.float32)
+            gold_logits = (hidden * selected_weight).sum(dim=-1)
+            if frozen_bias is not None:
+                selected_bias = frozen_bias.index_select(0, targets).to(dtype=torch.float32)
+                gold_logits = gold_logits + selected_bias
+            gold_logits = gold_logits / scaling
+
+            running_logsumexp: Any | None = None
+            vocab_size = int(frozen_weight.shape[0])
+            for start in range(0, vocab_size, chunk):
+                stop = min(start + chunk, vocab_size)
+                weight_chunk = frozen_weight[start:stop].to(dtype=torch.float32)
+                bias_chunk = None
+                if frozen_bias is not None:
+                    bias_chunk = frozen_bias[start:stop].to(dtype=torch.float32)
+                logits_chunk = torch.nn.functional.linear(hidden, weight_chunk, bias_chunk)
+                logits_chunk = logits_chunk / scaling
+                if not torch.isfinite(logits_chunk).all():
+                    raise ValueError("chunked FP32 output projection produced non-finite logits")
+                chunk_logsumexp = torch.logsumexp(logits_chunk, dim=-1)
+                running_logsumexp = (
+                    chunk_logsumexp
+                    if running_logsumexp is None
+                    else torch.logaddexp(running_logsumexp, chunk_logsumexp)
+                )
+            if running_logsumexp is None:
+                raise ValueError("production output vocabulary cannot be empty")
+            ctx.save_for_backward(hidden, targets, running_logsumexp)
+            ctx.frozen_weight = frozen_weight
+            ctx.frozen_bias = frozen_bias
+            ctx.chunk_size = chunk
+            ctx.logits_scaling = scaling
+            return gold_logits - running_logsumexp
+
+        @staticmethod
+        def backward(ctx: Any, grad_output: Any) -> tuple[Any, None, None, None, None, None]:
+            hidden, targets, logsumexp = ctx.saved_tensors
+            frozen_weight = ctx.frozen_weight
+            frozen_bias = ctx.frozen_bias
+            chunk = int(ctx.chunk_size)
+            scaling = float(ctx.logits_scaling)
+            gold_direction = frozen_weight.index_select(0, targets).to(dtype=torch.float32)
+            gold_direction = gold_direction / scaling
+            expected_direction = torch.zeros_like(hidden)
+            vocab_size = int(frozen_weight.shape[0])
+            for start in range(0, vocab_size, chunk):
+                stop = min(start + chunk, vocab_size)
+                weight_chunk = frozen_weight[start:stop].to(dtype=torch.float32)
+                bias_chunk = None
+                if frozen_bias is not None:
+                    bias_chunk = frozen_bias[start:stop].to(dtype=torch.float32)
+                logits_chunk = torch.nn.functional.linear(hidden, weight_chunk, bias_chunk)
+                logits_chunk = logits_chunk / scaling
+                probabilities = torch.exp(logits_chunk - logsumexp.unsqueeze(-1))
+                expected_direction.add_(probabilities @ (weight_chunk / scaling))
+            hidden_gradient = (gold_direction - expected_direction) * grad_output.unsqueeze(-1)
+            if not torch.isfinite(hidden_gradient).all():
+                raise ValueError("chunked FP32 output projection backward is non-finite")
+            return hidden_gradient, None, None, None, None, None
+
+    return _ChunkedGoldLogProb.apply(
+        hidden_fp32,
+        weight,
+        bias,
+        target_ids,
+        chunk_size,
+        logits_scaling,
+    )
 
 
 def _choice_log_odds_fp32(
@@ -335,6 +506,47 @@ def intervention_norm(states: Any, *, scale: float, scored_positions: int) -> fl
     if not math.isfinite(value) or value <= 0:
         raise ValueError("production intervention norm is degenerate")
     return value
+
+
+def effective_model_dtype_central_displacement(
+    baseline_state: Any,
+    nominal_delta: Any,
+    readout_gradient: Any,
+) -> EffectiveCentralDisplacement:
+    """Simulate the exact BF16 +/- additions used by both intervention paths."""
+
+    torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+    shapes = {
+        tuple(int(value) for value in getattr(tensor, "shape", ()))
+        for tensor in (baseline_state, nominal_delta, readout_gradient)
+    }
+    if len(shapes) != 1:
+        raise ValueError("effective displacement state, delta, and gradient shapes must match")
+    if baseline_state.dtype is not torch.bfloat16:
+        raise ValueError("effective production displacement requires a BF16 baseline state")
+    if not all(
+        bool(torch.isfinite(tensor).all().item())
+        for tensor in (baseline_state, nominal_delta, readout_gradient)
+    ):
+        raise ValueError("effective production displacement inputs must be finite")
+    delta_bf16 = nominal_delta.to(device=baseline_state.device, dtype=torch.bfloat16)
+    baseline_fp32 = baseline_state.to(dtype=torch.float32)
+    positive_state = baseline_state + delta_bf16
+    negative_state = baseline_state - delta_bf16
+    positive = positive_state.to(dtype=torch.float32) - baseline_fp32
+    negative = negative_state.to(dtype=torch.float32) - baseline_fp32
+    central = (positive - negative) / 2.0
+    predicted_change = float(
+        (readout_gradient.to(device=central.device, dtype=torch.float32) * central)
+        .sum()
+        .item()
+    )
+    return EffectiveCentralDisplacement(
+        positive=positive.detach(),
+        negative=negative.detach(),
+        central=central.detach(),
+        predicted_change=predicted_change,
+    )
 
 
 def _layer_tensor(output: Any) -> Any:
@@ -623,7 +835,7 @@ class ProductionP0Adapter:
             dtype=torch.long,
         )
         indices = torch.tensor(scored_positions, dtype=torch.long, device=device)
-        readout_states = last_hidden[0].index_select(0, indices).to(dtype=torch.float32)
+        readout_states_model_dtype = last_hidden[0].index_select(0, indices)
         if (
             intervention is not None
             and intervention.path == "direct"
@@ -631,9 +843,17 @@ class ProductionP0Adapter:
         ):
             delta = coerce_exact_tensor_delta(
                 intervention.tensor,
-                expected_shape=(1, int(readout_states.shape[0]), int(readout_states.shape[1])),
-            ).to(device=readout_states.device, dtype=readout_states.dtype)
-            readout_states = readout_states + delta[0]
+                expected_shape=(
+                    1,
+                    int(readout_states_model_dtype.shape[0]),
+                    int(readout_states_model_dtype.shape[1]),
+                ),
+            ).to(
+                device=readout_states_model_dtype.device,
+                dtype=readout_states_model_dtype.dtype,
+            )
+            readout_states_model_dtype = readout_states_model_dtype + delta[0]
+        readout_states = readout_states_model_dtype.to(dtype=torch.float32)
 
         mean_gold_ll, _token_log_probabilities = chunked_fp32_gold_log_likelihood(
             readout_states,
@@ -700,10 +920,21 @@ class ProductionP0Adapter:
         soft_prompt: Any,
         *,
         readout: ReadoutSpec,
+        item_id: str,
+        model_id: str,
+        task_id: str,
         scale: float,
     ) -> P0ItemResult:
         """Evaluate direct and propagated numerical controls for one item."""
 
+        if model_id != self.whitebox.model_id:
+            raise ValueError("P0 model_id must equal the bound adapter model")
+        _validate_p0_identity(
+            item_id=item_id,
+            model_id=model_id,
+            task_id=task_id,
+            scale=scale,
+        )
         if float(scale) not in PRODUCTION_P0_SCALE_GRID:
             raise ValueError("production P0 scale must belong to the fixed scale grid")
         baseline = self.forward(batch, soft_prompt, readout=readout)
@@ -726,6 +957,10 @@ class ProductionP0Adapter:
         finite_signals = _forward_result_is_finite(baseline)
         prompt_nonzero = bool(baseline.prompt_gradient.float().norm().item() > 0.0)
         return summarize_item_paths(
+            item_id=item_id,
+            model_id=model_id,
+            task_id=task_id,
+            scale=scale,
             direct=direct,
             propagated=propagated,
             finite_signals=finite_signals,
@@ -758,6 +993,9 @@ class ProductionP0Adapter:
                 path=path,
                 scale=scale,
                 perturbation_norm=0.0,
+                effective_positive_displacement_norm=0.0,
+                effective_negative_displacement_norm=0.0,
+                effective_central_displacement_norm=0.0,
                 identity_max_error=float("inf"),
                 noop_max_error=float("inf"),
                 positive_readout_delta=0.0,
@@ -775,7 +1013,16 @@ class ProductionP0Adapter:
             scored_positions=len(baseline.scored_position_indices),
         )
         delta = gradient_fp32 / gradient_norm * perturbation_size
-        predicted_change = float((gradient_fp32 * delta).sum().item())
+        model_dtype_states = states.to(dtype=self.whitebox.input_embeddings.weight.dtype)
+        effective = effective_model_dtype_central_displacement(
+            model_dtype_states,
+            delta,
+            gradient_fp32,
+        )
+        predicted_change = effective.predicted_change
+        effective_positive_norm = float(effective.positive.norm().item())
+        effective_negative_norm = float(effective.negative.norm().item())
+        effective_central_norm = float(effective.central.norm().item())
         identity = self._forward_impl(
             batch,
             soft_prompt,
@@ -840,6 +1087,9 @@ class ProductionP0Adapter:
             path=path,
             scale=scale,
             perturbation_norm=perturbation_size,
+            effective_positive_displacement_norm=effective_positive_norm,
+            effective_negative_displacement_norm=effective_negative_norm,
+            effective_central_displacement_norm=effective_central_norm,
             identity_max_error=identity_error,
             noop_max_error=noop_error,
             positive_readout_delta=positive_delta,
@@ -909,6 +1159,9 @@ def _path_numerically_valid(path: P0PathCheck) -> bool:
     values = (
         path.scale,
         path.perturbation_norm,
+        path.effective_positive_displacement_norm,
+        path.effective_negative_displacement_norm,
+        path.effective_central_displacement_norm,
         path.identity_max_error,
         path.noop_max_error,
         path.positive_readout_delta,
@@ -923,6 +1176,10 @@ def _path_numerically_valid(path: P0PathCheck) -> bool:
 
 def summarize_item_paths(
     *,
+    item_id: str,
+    model_id: str,
+    task_id: str,
+    scale: float,
     direct: P0PathCheck,
     propagated: P0PathCheck,
     finite_signals: bool,
@@ -930,13 +1187,25 @@ def summarize_item_paths(
 ) -> P0ItemResult:
     """Apply fail-closed item semantics without conflating route and readout validity."""
 
+    canonical_task = _validate_p0_identity(
+        item_id=item_id,
+        model_id=model_id,
+        task_id=task_id,
+        scale=scale,
+    )
     if direct.path != "direct" or propagated.path != "propagated":
         raise ValueError("P0 item paths must be direct then propagated")
+    if direct.scale != float(scale) or propagated.scale != float(scale):
+        raise ValueError("P0 path scales must equal the item scale")
     direct_pass = bool(
         finite_signals and prompt_gradient_nonzero and _path_numerically_valid(direct)
     )
     propagated_pass = bool(direct_pass and _path_numerically_valid(propagated))
     return P0ItemResult(
+        item_id=item_id.strip(),
+        model_id=model_id,
+        task_id=canonical_task,
+        scale=float(scale),
         direct=direct,
         propagated=propagated,
         finite_signals=bool(finite_signals),
@@ -949,17 +1218,70 @@ def summarize_item_paths(
     )
 
 
+def _canonical_task_id(task_id: str) -> str:
+    if not isinstance(task_id, str):
+        raise ValueError("P0 task_id must be ECQA or MATH-500")
+    collapsed = task_id.strip().upper().replace("_", "").replace("-", "")
+    canonical = {"ECQA": "ECQA", "MATH500": "MATH-500"}.get(collapsed)
+    if canonical is None:
+        raise ValueError("P0 task_id must be ECQA or MATH-500")
+    return canonical
+
+
+def _validate_p0_identity(
+    *,
+    item_id: str,
+    model_id: str,
+    task_id: str,
+    scale: float,
+) -> str:
+    if not isinstance(item_id, str) or not item_id.strip():
+        raise ValueError("P0 result requires a non-empty item_id")
+    if model_id not in {GRANITE_MODEL_ID, MINISTRAL_MODEL_ID, QWEN_MODEL_ID}:
+        raise ValueError("P0 result model_id is not an official production model")
+    canonical_task = _canonical_task_id(task_id)
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise ValueError("P0 result scale must be a frozen numeric scale")
+    if float(scale) not in PRODUCTION_P0_SCALE_GRID:
+        raise ValueError("P0 result scale must belong to the frozen scale grid")
+    return canonical_task
+
+
 def aggregate_required_task_p0(
     items: list[P0ItemResult] | tuple[P0ItemResult, ...],
-    *,
-    expected_items: int = 32,
 ) -> RequiredTaskP0Result:
     """Require exactly 32/32 direct passes for a required model-task cell."""
 
-    if expected_items <= 0:
-        raise ValueError("expected P0 item count must be positive")
-    if len(items) > expected_items:
-        raise ValueError("P0 item collection exceeds its frozen expected count")
+    expected_items = 32
+    if len(items) != expected_items:
+        raise ValueError("required model-task P0 aggregation requires exactly 32 items")
+    item_ids = [item.item_id for item in items]
+    if any(not isinstance(item_id, str) or not item_id.strip() for item_id in item_ids):
+        raise ValueError("required P0 aggregation rejects anonymous item results")
+    normalized_item_ids = [item_id.strip() for item_id in item_ids]
+    if len(set(normalized_item_ids)) != expected_items:
+        raise ValueError("required P0 aggregation needs 32 unique item_id values")
+    models = {item.model_id for item in items}
+    if len(models) != 1:
+        raise ValueError("required P0 aggregation needs a single required model")
+    model_id = next(iter(models))
+    if model_id not in {GRANITE_MODEL_ID, MINISTRAL_MODEL_ID}:
+        raise ValueError("required production model must be Granite or Ministral")
+    tasks = {_canonical_task_id(item.task_id) for item in items}
+    if len(tasks) != 1:
+        raise ValueError("required P0 aggregation needs a single required task")
+    task_id = next(iter(tasks))
+    scales = {float(item.scale) for item in items}
+    if len(scales) != 1:
+        raise ValueError("required P0 aggregation needs a single frozen scale")
+    scale = next(iter(scales))
+    if scale not in PRODUCTION_P0_SCALE_GRID:
+        raise ValueError("required P0 aggregation scale is outside the frozen grid")
+    for item in items:
+        if item.direct.path != "direct" or item.propagated.path != "propagated":
+            raise ValueError("required P0 aggregation found invalid path identities")
+        if item.direct.scale != scale or item.propagated.scale != scale:
+            raise ValueError("required P0 aggregation found path scale mismatch")
     direct_count = sum(int(item.direct_numerical_pass) for item in items)
     propagated_count = sum(int(item.propagated_routing_pass) for item in items)
     complete = len(items) == expected_items
@@ -972,6 +1294,9 @@ def aggregate_required_task_p0(
     else:
         status = "INVALID"
     return RequiredTaskP0Result(
+        model_id=model_id,
+        task_id=task_id,
+        scale=scale,
         item_count=len(items),
         expected_items=expected_items,
         direct_pass_count=direct_count,

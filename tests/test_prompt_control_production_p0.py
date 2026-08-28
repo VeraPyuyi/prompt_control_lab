@@ -9,6 +9,7 @@ import pytest
 
 from promptcontrollab.prompt_control_hf import (
     GRANITE_MODEL_ID,
+    MINISTRAL_MODEL_ID,
     QWEN_MODEL_ID,
     ReadoutSpec,
     SupervisedBatch,
@@ -231,7 +232,8 @@ def test_chunked_fp32_gold_ll_and_state_gradient_match_full_projection() -> None
 def test_chunked_projection_never_submits_the_full_fp32_vocabulary(monkeypatch: Any) -> None:
     torch.manual_seed(7)
     hidden = torch.randn(5, 9, requires_grad=True)
-    head = torch.nn.Linear(9, 1031, bias=True)
+    head = torch.nn.Linear(9, 1031, bias=True).to(torch.bfloat16)
+    head.requires_grad_(False)
     targets = torch.tensor([1, 220, 510, 777, 1030])
     observed_rows: list[int] = []
     original = torch.nn.functional.linear
@@ -253,6 +255,68 @@ def test_chunked_projection_never_submits_the_full_fp32_vocabulary(monkeypatch: 
     assert token_log_probs.shape == (5,)
     assert max(observed_rows) <= 64
     assert 1031 not in observed_rows
+
+
+def test_chunked_projection_rejects_non_bf16_or_trainable_head() -> None:
+    hidden = torch.randn(2, 5, requires_grad=True)
+    targets = torch.tensor([1, 2])
+    fp32_head = torch.nn.Linear(5, 17).requires_grad_(False)
+    with pytest.raises(ValueError, match="BF16"):
+        chunked_fp32_gold_log_likelihood(
+            hidden,
+            fp32_head,
+            targets,
+            chunk_size=8,
+            logits_scaling=1.0,
+        )
+
+    trainable_head = torch.nn.Linear(5, 17).to(torch.bfloat16)
+    with pytest.raises(ValueError, match="frozen"):
+        chunked_fp32_gold_log_likelihood(
+            hidden,
+            trainable_head,
+            targets,
+            chunk_size=8,
+            logits_scaling=1.0,
+        )
+
+
+def test_chunked_projection_autograd_saves_only_position_sized_fp32_tensors() -> None:
+    def saved_fp32_sizes(vocab_size: int) -> list[int]:
+        torch.manual_seed(vocab_size)
+        positions = 4
+        hidden_size = 11
+        hidden = torch.randn(positions, hidden_size, requires_grad=True)
+        head = torch.nn.Linear(hidden_size, vocab_size, bias=True).to(torch.bfloat16)
+        head.requires_grad_(False)
+        targets = torch.tensor([1, 7, vocab_size // 2, vocab_size - 1])
+        saved: list[int] = []
+
+        def pack(tensor: Any) -> Any:
+            if tensor.dtype is torch.float32:
+                saved.append(int(tensor.numel()))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            readout, _token_log_probs = chunked_fp32_gold_log_likelihood(
+                hidden,
+                head,
+                targets,
+                chunk_size=64,
+                logits_scaling=1.0,
+            )
+            readout.backward()
+        assert hidden.grad is not None
+        return saved
+
+    small = saved_fp32_sizes(257)
+    large = saved_fp32_sizes(4097)
+    position_budget = 4 * 11 + 4
+
+    assert sum(small) <= 3 * position_budget
+    assert sum(large) <= 3 * position_budget
+    assert sum(large) == sum(small)
+    assert max(large) <= 4 * 11
 
 
 def test_gold_prediction_positions_and_target_ids_are_exactly_aligned() -> None:
@@ -310,6 +374,9 @@ def test_direct_and_propagated_checks_preserve_positions_and_pass_central_differ
         _batch(),
         prompt,
         readout=ReadoutSpec.gold_log_likelihood(),
+        item_id="math500-test-0001",
+        model_id=GRANITE_MODEL_ID,
+        task_id="MATH-500",
         scale=0.005,
     )
 
@@ -334,11 +401,14 @@ def test_intervention_norm_uses_median_token_norm_and_scored_position_count() ->
     assert value == pytest.approx(0.01 * 5.0 * 3.0)
 
 
-def _path(path: str, *, passed: bool) -> P0PathCheck:
+def _path(path: str, *, passed: bool, scale: float = 0.005) -> P0PathCheck:
     return P0PathCheck(
         path=path,  # type: ignore[arg-type]
-        scale=0.005,
+        scale=scale,
         perturbation_norm=0.1,
+        effective_positive_displacement_norm=0.1,
+        effective_negative_displacement_norm=0.1,
+        effective_central_displacement_norm=0.1,
         identity_max_error=0.0,
         noop_max_error=0.0,
         positive_readout_delta=0.1 if passed else 0.0,
@@ -354,6 +424,10 @@ def _path(path: str, *, passed: bool) -> P0PathCheck:
 
 def test_propagated_failure_only_disables_causal_routing_language() -> None:
     item = summarize_item_paths(
+        item_id="math500-test-0001",
+        model_id=GRANITE_MODEL_ID,
+        task_id="MATH-500",
+        scale=0.005,
         direct=_path("direct", passed=True),
         propagated=_path("propagated", passed=False),
         finite_signals=True,
@@ -368,39 +442,129 @@ def test_propagated_failure_only_disables_causal_routing_language() -> None:
 
 
 def test_required_task_p0_is_32_of_32_or_not_passed() -> None:
-    passing_item = summarize_item_paths(
-        direct=_path("direct", passed=True),
-        propagated=_path("propagated", passed=True),
-        finite_signals=True,
-        prompt_gradient_nonzero=True,
-    )
-    all_pass = aggregate_required_task_p0([passing_item] * 32, expected_items=32)
+    def passing_item(index: int) -> Any:
+        return summarize_item_paths(
+            item_id=f"ecqa-test-{index:04d}",
+            model_id=GRANITE_MODEL_ID,
+            task_id="ECQA",
+            scale=0.005,
+            direct=_path("direct", passed=True),
+            propagated=_path("propagated", passed=True),
+            finite_signals=True,
+            prompt_gradient_nonzero=True,
+        )
+
+    passing_items = [passing_item(index) for index in range(32)]
+    all_pass = aggregate_required_task_p0(passing_items)
     one_failed = aggregate_required_task_p0(
-        [passing_item] * 31
-        + [
+        [
+            *passing_items[:31],
             summarize_item_paths(
+                item_id="ecqa-test-0031",
+                model_id=GRANITE_MODEL_ID,
+                task_id="ECQA",
+                scale=0.005,
                 direct=_path("direct", passed=False),
                 propagated=_path("propagated", passed=True),
                 finite_signals=True,
                 prompt_gradient_nonzero=True,
-            )
+            ),
         ],
-        expected_items=32,
     )
-    incomplete = aggregate_required_task_p0([passing_item] * 31, expected_items=32)
 
     assert all_pass.direct_numerical_pass is True
     assert all_pass.propagated_routing_pass is True
     assert all_pass.diagnostic_status == "INCONCLUSIVE"
     assert one_failed.direct_numerical_pass is False
     assert one_failed.diagnostic_status == "INVALID"
-    assert incomplete.direct_numerical_pass is False
-    assert incomplete.diagnostic_status == "INCONCLUSIVE"
     assert "SUPPORTED_WITHIN_SCOPE" not in {
         all_pass.diagnostic_status,
         one_failed.diagnostic_status,
-        incomplete.diagnostic_status,
     }
+
+
+def test_required_task_p0_rejects_replay_mixed_identity_or_smaller_budget() -> None:
+    def item(index: int) -> Any:
+        return summarize_item_paths(
+            item_id=f"ecqa-test-{index:04d}",
+            model_id=MINISTRAL_MODEL_ID,
+            task_id="ECQA",
+            scale=0.01,
+            direct=_path("direct", passed=True, scale=0.01),
+            propagated=_path("propagated", passed=True, scale=0.01),
+            finite_signals=True,
+            prompt_gradient_nonzero=True,
+        )
+
+    items = [item(index) for index in range(32)]
+    with pytest.raises(ValueError, match="exactly 32"):
+        aggregate_required_task_p0(items[:31])
+    with pytest.raises(TypeError):
+        aggregate_required_task_p0(items, expected_items=1)  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="unique item_id"):
+        aggregate_required_task_p0([*items[:31], items[0]])
+    with pytest.raises(ValueError, match="unique item_id"):
+        aggregate_required_task_p0(
+            [*items[:31], replace(items[0], item_id=f" {items[0].item_id} ")]
+        )
+    with pytest.raises(ValueError, match="single required model"):
+        aggregate_required_task_p0(
+            [*items[:31], replace(items[31], model_id=GRANITE_MODEL_ID)]
+        )
+    with pytest.raises(ValueError, match="single required task"):
+        aggregate_required_task_p0([*items[:31], replace(items[31], task_id="MATH-500")])
+    with pytest.raises(ValueError, match="single frozen scale"):
+        aggregate_required_task_p0(
+            [
+                *items[:31],
+                replace(
+                    items[31],
+                    scale=0.02,
+                    direct=_path("direct", passed=True, scale=0.02),
+                    propagated=_path("propagated", passed=True, scale=0.02),
+                ),
+            ]
+        )
+    with pytest.raises(ValueError, match="required production model"):
+        aggregate_required_task_p0(
+            [replace(value, model_id=QWEN_MODEL_ID) for value in items]
+        )
+
+
+def test_item_identity_is_nonempty_bound_to_adapter_and_path_scale() -> None:
+    production, _model, prompt = _production_adapter()
+    readout = ReadoutSpec.gold_log_likelihood()
+    with pytest.raises(ValueError, match="bound adapter model"):
+        production.evaluate_item(
+            _batch(),
+            prompt,
+            readout=readout,
+            item_id="math500-test-0001",
+            model_id=MINISTRAL_MODEL_ID,
+            task_id="MATH-500",
+            scale=0.005,
+        )
+    with pytest.raises(ValueError, match="non-empty item_id"):
+        production.evaluate_item(
+            _batch(),
+            prompt,
+            readout=readout,
+            item_id=" ",
+            model_id=GRANITE_MODEL_ID,
+            task_id="MATH-500",
+            scale=0.005,
+        )
+    with pytest.raises(ValueError, match="path scales"):
+        summarize_item_paths(
+            item_id="math500-test-0001",
+            model_id=GRANITE_MODEL_ID,
+            task_id="MATH-500",
+            scale=0.005,
+            direct=_path("direct", passed=True, scale=0.01),
+            propagated=_path("propagated", passed=True, scale=0.005),
+            finite_signals=True,
+            prompt_gradient_nonzero=True,
+        )
 
 
 def test_minimum_scale_must_pass_both_tasks_at_32_of_32() -> None:
@@ -635,6 +799,68 @@ def test_production_requires_bf16_weights_but_keeps_prompt_fp32() -> None:
         )
 
 
+def test_production_rejects_explicit_quantization_markers_and_packed_weights() -> None:
+    marked_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    marked_model.is_quantized = True
+    marked_whitebox = create_whitebox_adapter(GRANITE_MODEL_ID, marked_model, TinyTokenizer())
+    with pytest.raises(ValueError, match="quantized"):
+        ProductionP0Adapter(marked_whitebox)
+
+    quantizer_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    quantizer_model.quantizer = object()
+    quantizer_whitebox = create_whitebox_adapter(
+        GRANITE_MODEL_ID,
+        quantizer_model,
+        TinyTokenizer(),
+    )
+    with pytest.raises(ValueError, match="quantized"):
+        ProductionP0Adapter(quantizer_whitebox)
+
+    configured_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    configured_model.config.quantization_config = {"bits": 8}
+    configured_whitebox = create_whitebox_adapter(
+        GRANITE_MODEL_ID,
+        configured_model,
+        TinyTokenizer(),
+    )
+    with pytest.raises(ValueError, match="quantized"):
+        ProductionP0Adapter(configured_whitebox)
+
+    packed_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    packed_model.model.layers[0].register_buffer(
+        "qweight",
+        torch.ones(7, 7, dtype=torch.int8),
+    )
+    packed_whitebox = create_whitebox_adapter(GRANITE_MODEL_ID, packed_model, TinyTokenizer())
+    with pytest.raises(ValueError, match="packed quantization buffer"):
+        ProductionP0Adapter(packed_whitebox)
+
+
+def test_production_allows_ordinary_nonfloating_buffers_but_rejects_quantized_module() -> None:
+    ordinary_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    ordinary_model.model.register_buffer("position_ids", torch.arange(8, dtype=torch.long))
+    ordinary_whitebox = create_whitebox_adapter(
+        GRANITE_MODEL_ID,
+        ordinary_model,
+        TinyTokenizer(),
+    )
+    ProductionP0Adapter(ordinary_whitebox)
+
+    class Linear8bitLt(torch.nn.Module):  # type: ignore[name-defined,misc]
+        def forward(self, hidden: Any) -> Any:
+            return hidden
+
+    quantized_model = GraniteForCausalLM().to(dtype=torch.bfloat16)
+    quantized_model.model.quantized_projection = Linear8bitLt()
+    quantized_whitebox = create_whitebox_adapter(
+        GRANITE_MODEL_ID,
+        quantized_model,
+        TinyTokenizer(),
+    )
+    with pytest.raises(ValueError, match="quantized module"):
+        ProductionP0Adapter(quantized_whitebox)
+
+
 def test_production_rechecks_bf16_contract_before_every_forward() -> None:
     production, model, prompt = _production_adapter()
     model.model.layers[-1].linear.weight.data = (
@@ -647,6 +873,30 @@ def test_production_rechecks_bf16_contract_before_every_forward() -> None:
             prompt,
             readout=ReadoutSpec.gold_log_likelihood(),
         )
+
+
+def test_effective_central_prediction_uses_actual_bf16_rounding() -> None:
+    from promptcontrollab.prompt_control_production_p0 import (
+        effective_model_dtype_central_displacement,
+    )
+
+    state = torch.tensor([[1.0]], dtype=torch.bfloat16)
+    nominal_delta = torch.tensor([[0.003]], dtype=torch.float32)
+    gradient = torch.tensor([[2.0]], dtype=torch.float32)
+
+    effective = effective_model_dtype_central_displacement(
+        state,
+        nominal_delta,
+        gradient,
+    )
+
+    assert effective.positive.item() == 0.0
+    assert effective.negative.item() == pytest.approx(-0.00390625)
+    assert effective.central.item() == pytest.approx(0.001953125)
+    assert effective.predicted_change == pytest.approx(0.00390625)
+    assert effective.predicted_change != pytest.approx(
+        float((gradient * nominal_delta).sum().item())
+    )
 
 
 def test_production_forward_does_not_change_legacy_whitebox_behavior() -> None:
@@ -682,6 +932,10 @@ def test_direct_intervention_rejects_sequence_length_mismatch_before_projection(
 def test_path_summary_rejects_nonfinite_signals_even_when_controls_are_marked_passed() -> None:
     passing = _path("direct", passed=True)
     item = summarize_item_paths(
+        item_id="ecqa-test-0001",
+        model_id=GRANITE_MODEL_ID,
+        task_id="ECQA",
+        scale=0.005,
         direct=replace(passing, positive_readout_delta=float("nan")),
         propagated=_path("propagated", passed=True),
         finite_signals=True,
