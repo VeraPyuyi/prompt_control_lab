@@ -551,6 +551,15 @@ def test_streaming_moment_accepts_one_pass_iterables_and_batches_matrix_updates(
     with pytest.raises(ValueError):
         result.second_moment.setflags(write=True)
 
+    for invalid_block_size in (1.9, float("nan"), float("inf"), True, 0):
+        with pytest.raises(ValueError, match="positive integer"):
+            fit_streaming_uncentered_moment(
+                plan,
+                iter(records),
+                hidden_dimension=2,
+                update_block_size=invalid_block_size,  # type: ignore[arg-type]
+            )
+
 
 def test_extreme_finite_tost_values_fail_closed_instead_of_raising() -> None:
     result = paired_token_normalized_tost(
@@ -576,4 +585,24 @@ def test_ig_rejects_overflowing_endpoint_difference() -> None:
             end_states=np.ones((1, 1)),
             projector=np.eye(1),
             readout_and_gradient=overflowing,
+        )
+
+
+def test_ig_rejects_tokenwise_reconstruction_overflow_even_when_totals_cancel() -> None:
+    _, samples = _declared_samples(1)
+
+    def cancelling(states: np.ndarray) -> tuple[float, np.ndarray]:
+        del states
+        return 0.0, np.asarray(
+            [[1e308, 1e308], [-1e308, -1e308]],
+            dtype=np.float64,
+        )
+
+    with pytest.raises(ValueError, match="tokenwise reconstructed effects are non-finite"):
+        integrate_multi_position_effect(
+            sample_handle=samples[0],
+            start_states=np.zeros((2, 2), dtype=np.float64),
+            end_states=np.ones((2, 2), dtype=np.float64),
+            projector=np.diag([1.0, 0.0]),
+            readout_and_gradient=cancelling,
         )

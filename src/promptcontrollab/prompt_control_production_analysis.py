@@ -565,7 +565,10 @@ def fit_streaming_uncentered_moment(
 
     if not isinstance(plan, ProductionAnalysisPlan):
         raise TypeError("streaming moment requires a verified ProductionAnalysisPlan")
-    if isinstance(update_block_size, bool) or update_block_size < 1:
+    if not isinstance(update_block_size, Integral) or isinstance(update_block_size, bool):
+        raise ValueError("update_block_size must be a positive integer")
+    update_block_size_value = int(update_block_size)
+    if update_block_size_value < 1:
         raise ValueError("update_block_size must be a positive integer")
     core_handles = tuple(handle for handle in plan.handles if handle.role == "calibration_core")
     if len(core_handles) != CALIBRATION_CORE_ITEMS:
@@ -616,7 +619,7 @@ def fit_streaming_uncentered_moment(
                 buffer.append(pending.delta)
                 observations_seen += 1
                 position += 1
-                if len(buffer) >= update_block_size:
+                if len(buffer) >= update_block_size_value:
                     flush()
                 try:
                     pending = validate_observation(next(iterator))
@@ -655,7 +658,7 @@ def fit_streaming_uncentered_moment(
         draw_item_pair_count=CALIBRATION_RANDOM_DRAWS * CALIBRATION_CORE_ITEMS,
         state_dimension=int(hidden_dimension),
         weighting="token_position_equal_weight",
-        update_block_size=int(update_block_size),
+        update_block_size=update_block_size_value,
         matrix_update_count=matrix_updates,
     )
 
@@ -860,12 +863,16 @@ def integrate_multi_position_effect(
         )
         if not all(math.isfinite(value) for value in derived_scalars):
             raise ValueError("IG integrated effects are non-finite")
+        with np.errstate(over="ignore", invalid="ignore"):
+            position_reconstructed = position_within + position_outside
+        if not np.isfinite(position_reconstructed).all():
+            raise ValueError("IG tokenwise reconstructed effects are non-finite")
         tokenwise = tuple(
             PositionIntegratedEffect(
                 position_index=index,
                 within_effect=float(position_within[index]),
                 outside_effect=float(position_outside[index]),
-                reconstructed_effect=float(position_within[index] + position_outside[index]),
+                reconstructed_effect=float(position_reconstructed[index]),
             )
             for index in range(int(start.shape[0]))
         )
