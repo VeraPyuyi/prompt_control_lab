@@ -163,11 +163,11 @@ def _evidence():
         _calibration_deltas(plan),
         hidden_dimension=_HIDDEN,
     )
-    return prediction_plan, receipts, evidence, subspace, tuple(seen_requests)
+    return prediction_plan, runs, receipts, evidence, subspace, tuple(seen_requests)
 
 
 def test_gradient_capability_hides_outcomes_and_seals_collection_and_join() -> None:
-    prediction_plan, receipts, evidence, _subspace, seen_requests = _evidence()
+    prediction_plan, runs, receipts, evidence, _subspace, seen_requests = _evidence()
 
     assert prediction_plan.pair_ids == ("2101-2102", "2101-2103", "2101-2104")
     assert len(prediction_plan.selection_sample_handles) == 3 * 300
@@ -193,10 +193,12 @@ def test_gradient_capability_hides_outcomes_and_seals_collection_and_join() -> N
         )
     with pytest.raises(RuntimeError, match="already been joined"):
         join_prediction_evidence(prediction_plan, receipts)
+    with pytest.raises(RuntimeError, match="already exists"):
+        build_production_prediction_plan(prediction_plan.analysis_plan, runs)
 
 
 def test_predictor_requires_factory_bound_subspace_and_freezes_all_baselines() -> None:
-    prediction_plan, _receipts, evidence, subspace, _requests = _evidence()
+    prediction_plan, _runs, _receipts, evidence, subspace, _requests = _evidence()
     bundle = fit_production_predictors(prediction_plan, subspace, evidence)
 
     assert bundle.training_sample_count == 3 * 300
@@ -231,7 +233,7 @@ def test_ridge_one_se_uses_strongest_regularization_for_equal_errors() -> None:
 
 
 def test_terminal_combines_prediction_and_gate_and_consumes_heldout_once() -> None:
-    prediction_plan, _receipts, evidence, subspace, _requests = _evidence()
+    prediction_plan, _runs, _receipts, evidence, subspace, _requests = _evidence()
     bundle = fit_production_predictors(prediction_plan, subspace, evidence)
     thresholds = calibrate_matched_recall_gate(bundle, evidence)
 
@@ -246,6 +248,8 @@ def test_terminal_combines_prediction_and_gate_and_consumes_heldout_once() -> No
     assert result.item_count == 200
     assert result.pair_count == 3
     assert result.random_baseline_aggregation == "per_item_median_of_32"
+    assert result.norm_improvement is not None
+    assert result.random_improvement is not None
     assert result.norm_improvement.requested_samples == PREDICTION_BOOTSTRAP_SAMPLES
     first = result.rows[0]
     assert first.random_prediction == pytest.approx(float(np.median(first.random_predictions)))
@@ -271,3 +275,30 @@ def test_terminal_combines_prediction_and_gate_and_consumes_heldout_once() -> No
         )
     with pytest.raises(RuntimeError, match="already been consumed"):
         evaluate_production_prediction_terminal(bundle, thresholds, evidence)
+
+
+def test_degenerate_bootstrap_returns_inconclusive_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prediction_plan, _runs, _receipts, evidence, subspace, _requests = _evidence()
+    bundle = fit_production_predictors(prediction_plan, subspace, evidence)
+    thresholds = calibrate_matched_recall_gate(bundle, evidence)
+
+    def fail_bootstrap(*_args: object, **_kwargs: object) -> object:
+        raise ValueError(
+            "too few successful two-way bootstrap draws; the item-by-run panel is too sparse"
+        )
+
+    monkeypatch.setattr(
+        "promptcontrollab.prompt_control_production_prediction.two_way_cluster_bootstrap",
+        fail_bootstrap,
+    )
+    terminal = evaluate_production_prediction_terminal(bundle, thresholds, evidence)
+
+    assert terminal.prediction.decision == "INCONCLUSIVE"
+    assert terminal.prediction.bootstrap_status == "inconclusive"
+    assert terminal.prediction.bootstrap_reason == (
+        "insufficient_successful_two_way_bootstrap_draws"
+    )
+    assert terminal.prediction.norm_improvement is None
+    assert terminal.prediction.random_improvement is None

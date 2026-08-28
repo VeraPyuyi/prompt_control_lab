@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import statistics
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -74,6 +75,10 @@ _OBSERVATION_AUTHORITY = object()
 _EVIDENCE_AUTHORITY = object()
 _BUNDLE_AUTHORITY = object()
 _THRESHOLD_AUTHORITY = object()
+_RUN_SET_LIFECYCLES: dict[
+    tuple[object, str, str, tuple[int, ...]], _PredictionLifecycle
+] = {}
+_RUN_SET_LIFECYCLE_LOCK = threading.Lock()
 
 
 def _immutable_float_array(
@@ -177,6 +182,19 @@ def build_production_prediction_plan(
     selection = select_production_run_pairs(analysis_plan, records)
     if len(selection.full_pairs) != 3:
         raise ValueError("prediction requires three eligible lexicographic run pairs")
+    run_set_key = (
+        analysis_plan._plan_token,
+        selection.full_pairs[0].model_id,
+        selection.full_pairs[0].task,
+        tuple(sorted(run.seed for run in records)),
+    )
+    with _RUN_SET_LIFECYCLE_LOCK:
+        if run_set_key in _RUN_SET_LIFECYCLES:
+            raise RuntimeError(
+                "a prediction capability already exists for this verified production run set"
+            )
+        lifecycle = _PredictionLifecycle()
+        _RUN_SET_LIFECYCLES[run_set_key] = lifecycle
     by_seed = {run.seed: run for run in records}
     plan_token = object()
     samples: list[PredictionSampleHandle] = []
@@ -235,7 +253,7 @@ def build_production_prediction_plan(
         "pair_ids": tuple(pair_ids),
         "sample_handles": tuple(samples),
         "_bound_samples": tuple(bound_samples),
-        "_lifecycle": _PredictionLifecycle(),
+        "_lifecycle": lifecycle,
         "_plan_token": plan_token,
         "_authority": _PLAN_AUTHORITY,
     }
@@ -670,8 +688,10 @@ class HeldoutPredictionResult:
     random_mae: float
     norm_reduction_fraction: float | None
     random_reduction_fraction: float | None
-    norm_improvement: TwoWayClusterBootstrapResult
-    random_improvement: TwoWayClusterBootstrapResult
+    norm_improvement: TwoWayClusterBootstrapResult | None
+    random_improvement: TwoWayClusterBootstrapResult | None
+    bootstrap_status: Literal["complete", "inconclusive"]
+    bootstrap_reason: str | None
     random_baseline_aggregation: Literal["per_item_median_of_32"]
     rows: tuple[HeldoutPredictionRow, ...]
 
@@ -726,31 +746,52 @@ def _evaluate_heldout_prediction(
     random_reduction = None if random_mae == 0.0 else 1.0 - primary_mae / random_mae
     sample_count = PREDICTION_BOOTSTRAP_SAMPLES
     seed = PREDICTION_BOOTSTRAP_SEED
-    norm_improvement = two_way_cluster_bootstrap(
-        [
-            ClusterObservation(
-                item_id=row.item_id,
-                run_id=row.pair_id,
-                value=row.norm_error - row.primary_error,
-            )
-            for row in rows
-        ],
-        samples=sample_count,
-        seed=seed,
-    )
-    random_improvement = two_way_cluster_bootstrap(
-        [
-            ClusterObservation(
-                item_id=row.item_id,
-                run_id=row.pair_id,
-                value=row.random_error - row.primary_error,
-            )
-            for row in rows
-        ],
-        samples=sample_count,
-        seed=seed + 1,
-    )
-    if norm_reduction is None or random_reduction is None:
+    bootstrap_status: Literal["complete", "inconclusive"]
+    bootstrap_reason: str | None
+    try:
+        norm_improvement = two_way_cluster_bootstrap(
+            [
+                ClusterObservation(
+                    item_id=row.item_id,
+                    run_id=row.pair_id,
+                    value=row.norm_error - row.primary_error,
+                )
+                for row in rows
+            ],
+            samples=sample_count,
+            seed=seed,
+        )
+        random_improvement = two_way_cluster_bootstrap(
+            [
+                ClusterObservation(
+                    item_id=row.item_id,
+                    run_id=row.pair_id,
+                    value=row.random_error - row.primary_error,
+                )
+                for row in rows
+            ],
+            samples=sample_count,
+            seed=seed + 1,
+        )
+    except ValueError as exc:
+        if (
+            BOOTSTRAP_DEGENERATE_POLICY != "inconclusive"
+            or "too few successful two-way bootstrap draws" not in str(exc)
+        ):
+            raise
+        norm_improvement = None
+        random_improvement = None
+        bootstrap_status = "inconclusive"
+        bootstrap_reason = "insufficient_successful_two_way_bootstrap_draws"
+    else:
+        bootstrap_status = "complete"
+        bootstrap_reason = None
+    if (
+        norm_reduction is None
+        or random_reduction is None
+        or norm_improvement is None
+        or random_improvement is None
+    ):
         decision: PredictionDecision = "INCONCLUSIVE"
     elif (
         norm_reduction < PREDICTION_REDUCTION_THRESHOLD
@@ -780,6 +821,8 @@ def _evaluate_heldout_prediction(
         random_reduction_fraction=random_reduction,
         norm_improvement=norm_improvement,
         random_improvement=random_improvement,
+        bootstrap_status=bootstrap_status,
+        bootstrap_reason=bootstrap_reason,
         random_baseline_aggregation="per_item_median_of_32",
         rows=tuple(rows),
     )
