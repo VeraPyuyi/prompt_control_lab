@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import json
 from dataclasses import replace
+from functools import lru_cache
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -14,6 +16,12 @@ from promptcontrollab.prompt_control_hf import (
     ReadoutSpec,
     SupervisedBatch,
     create_whitebox_adapter,
+)
+from promptcontrollab.prompt_control_production_data import (
+    ECQA_DATASET,
+    ProductionManifest,
+    ProductionSourceRows,
+    build_production_manifest,
 )
 from promptcontrollab.prompt_control_production_p0 import (
     PRODUCTION_P0_SCALE_GRID,
@@ -33,7 +41,103 @@ checkpoint_module = importlib.import_module("torch.utils.checkpoint")
 
 
 class TinyTokenizer:
-    all_special_ids: tuple[int, ...] = (0, 1, 2, 3)
+    all_special_ids: ClassVar[tuple[int, ...]] = (0, 1, 2, 3)
+    vocab_size = 311
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool | None = None,
+        **_: Any,
+    ) -> Any:
+        if enable_thinking is True:
+            raise AssertionError("thinking must remain disabled")
+        rendered = "<B>"
+        for message in messages:
+            if message["role"] == "user":
+                rendered += "<U>" + message["content"] + "</U>"
+            elif message["role"] == "assistant":
+                rendered += "<A>" + message["content"] + "</A>"
+            else:
+                raise AssertionError("unexpected chat role")
+        if add_generation_prompt:
+            rendered += "<A>"
+        if tokenize:
+            return self(rendered, add_special_tokens=False)["input_ids"]
+        return rendered
+
+    def __call__(
+        self,
+        text: str,
+        *,
+        add_special_tokens: bool = False,
+        return_offsets_mapping: bool = False,
+        **_: Any,
+    ) -> dict[str, Any]:
+        del add_special_tokens
+        ids = [4 + (ord(character) % 307) for character in text]
+        result: dict[str, Any] = {
+            "input_ids": ids,
+            "attention_mask": [1] * len(ids),
+        }
+        if return_offsets_mapping:
+            result["offset_mapping"] = [
+                (index, index + 1) for index in range(len(text))
+            ]
+        return result
+
+    def get_vocab(self) -> dict[str, int]:
+        return {f"t{index}": index for index in range(self.vocab_size)}
+
+    def decode(self, ids: list[int], *, skip_special_tokens: bool) -> str:
+        del skip_special_tokens
+        return " ".join(str(value) for value in ids)
+
+
+def _ecqa_row(index: int, *, split: str) -> dict[str, Any]:
+    options = [f"option-{split}-{index}-{label}" for label in "ABCDE"]
+    answer_index = index % len(options)
+    return {
+        "q_text": f"question {split} {index}",
+        "q_op1": options[0],
+        "q_op2": options[1],
+        "q_op3": options[2],
+        "q_op4": options[3],
+        "q_op5": options[4],
+        "q_ans": options[answer_index],
+        "_pcl_dataset_id": ECQA_DATASET,
+        "_pcl_configuration": None,
+        "_pcl_split": split,
+        "_pcl_row_index": index,
+    }
+
+
+@lru_cache(maxsize=1)
+def _ecqa_manifest() -> ProductionManifest:
+    tokenizers = {
+        GRANITE_MODEL_ID: TinyTokenizer(),
+        MINISTRAL_MODEL_ID: TinyTokenizer(),
+        QWEN_MODEL_ID: TinyTokenizer(),
+    }
+    return build_production_manifest(
+        "ecqa",
+        ProductionSourceRows(
+            optimization=tuple(_ecqa_row(index, split="train") for index in range(192)),
+            analysis=tuple(
+                [
+                    *(
+                        _ecqa_row(index, split="validation")
+                        for index in range(250)
+                    ),
+                    *(_ecqa_row(index, split="test") for index in range(250)),
+                ]
+            ),
+        ),
+        tokenizers,
+    )
 
 
 class TinyLayer(torch.nn.Module):  # type: ignore[name-defined,misc]
@@ -370,16 +474,19 @@ def test_exact_tensor_intervention_accepts_only_unbatched_or_exact_batched_tenso
 
 def test_direct_and_propagated_checks_preserve_positions_and_pass_central_difference() -> None:
     production, _model, prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+    production_item = manifest.pools["calibration_p0"][0]
     result = production.evaluate_item(
-        _batch(),
+        manifest,
+        production_item,
         prompt,
         readout=ReadoutSpec.gold_log_likelihood(),
-        item_id="math500-test-0001",
-        model_id=GRANITE_MODEL_ID,
-        task_id="MATH-500",
         scale=0.005,
     )
 
+    assert result.identity.item_id == production_item.item_id
+    assert result.identity.source == production_item.source
+    assert result.identity.task == production_item.task
     assert result.direct_numerical_pass is True
     assert result.propagated_routing_pass is True
     for path in (result.direct, result.propagated):
@@ -423,10 +530,15 @@ def _path(path: str, *, passed: bool, scale: float = 0.005) -> P0PathCheck:
 
 
 def test_propagated_failure_only_disables_causal_routing_language() -> None:
+    production, _model, _prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+    identity = production.bind_calibration_p0_item(
+        manifest,
+        manifest.pools["calibration_p0"][0],
+    )
     item = summarize_item_paths(
-        item_id="math500-test-0001",
+        identity=identity,
         model_id=GRANITE_MODEL_ID,
-        task_id="MATH-500",
         scale=0.005,
         direct=_path("direct", passed=True),
         propagated=_path("propagated", passed=False),
@@ -442,33 +554,32 @@ def test_propagated_failure_only_disables_causal_routing_language() -> None:
 
 
 def test_required_task_p0_is_32_of_32_or_not_passed() -> None:
-    def passing_item(index: int) -> Any:
+    production, _model, _prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+
+    def manifest_item(index: int, *, direct_passed: bool = True) -> Any:
+        identity = production.bind_calibration_p0_item(
+            manifest,
+            manifest.pools["calibration_p0"][index],
+        )
         return summarize_item_paths(
-            item_id=f"ecqa-test-{index:04d}",
+            identity=identity,
             model_id=GRANITE_MODEL_ID,
-            task_id="ECQA",
             scale=0.005,
-            direct=_path("direct", passed=True),
+            direct=_path("direct", passed=direct_passed),
             propagated=_path("propagated", passed=True),
             finite_signals=True,
             prompt_gradient_nonzero=True,
         )
 
-    passing_items = [passing_item(index) for index in range(32)]
-    all_pass = aggregate_required_task_p0(passing_items)
+    passing_items = [manifest_item(index) for index in range(32)]
+    all_pass = aggregate_required_task_p0(manifest, production, passing_items)
     one_failed = aggregate_required_task_p0(
+        manifest,
+        production,
         [
             *passing_items[:31],
-            summarize_item_paths(
-                item_id="ecqa-test-0031",
-                model_id=GRANITE_MODEL_ID,
-                task_id="ECQA",
-                scale=0.005,
-                direct=_path("direct", passed=False),
-                propagated=_path("propagated", passed=True),
-                finite_signals=True,
-                prompt_gradient_nonzero=True,
-            ),
+            manifest_item(31, direct_passed=False),
         ],
     )
 
@@ -484,11 +595,17 @@ def test_required_task_p0_is_32_of_32_or_not_passed() -> None:
 
 
 def test_required_task_p0_rejects_replay_mixed_identity_or_smaller_budget() -> None:
+    production, _model, _prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+
     def item(index: int) -> Any:
+        identity = production.bind_calibration_p0_item(
+            manifest,
+            manifest.pools["calibration_p0"][index],
+        )
         return summarize_item_paths(
-            item_id=f"ecqa-test-{index:04d}",
-            model_id=MINISTRAL_MODEL_ID,
-            task_id="ECQA",
+            identity=identity,
+            model_id=GRANITE_MODEL_ID,
             scale=0.01,
             direct=_path("direct", passed=True, scale=0.01),
             propagated=_path("propagated", passed=True, scale=0.01),
@@ -498,23 +615,60 @@ def test_required_task_p0_rejects_replay_mixed_identity_or_smaller_budget() -> N
 
     items = [item(index) for index in range(32)]
     with pytest.raises(ValueError, match="exactly 32"):
-        aggregate_required_task_p0(items[:31])
+        aggregate_required_task_p0(manifest, production, items[:31])
     with pytest.raises(TypeError):
-        aggregate_required_task_p0(items, expected_items=1)  # type: ignore[call-arg]
-    with pytest.raises(ValueError, match="unique item_id"):
-        aggregate_required_task_p0([*items[:31], items[0]])
-    with pytest.raises(ValueError, match="unique item_id"):
+        aggregate_required_task_p0(  # type: ignore[call-arg]
+            manifest,
+            production,
+            items,
+            expected_items=1,
+        )
+    with pytest.raises(ValueError, match="calibration_p0 identities"):
+        aggregate_required_task_p0(manifest, production, [*items[:31], items[0]])
+
+    replayed_identity = items[0].identity
+    renamed_replays = [
+        replace(
+            items[0],
+            identity=replace(replayed_identity, item_id=f"renamed-{index:02d}"),
+        )
+        for index in range(32)
+    ]
+    with pytest.raises(ValueError, match="calibration_p0 identities"):
+        aggregate_required_task_p0(manifest, production, renamed_replays)
+
+    arbitrary_ids = [
+        replace(
+            result,
+            identity=replace(result.identity, item_id=f"arbitrary-{index:02d}"),
+        )
+        for index, result in enumerate(items)
+    ]
+    with pytest.raises(ValueError, match="calibration_p0 identities"):
+        aggregate_required_task_p0(manifest, production, arbitrary_ids)
+
+    with pytest.raises(ValueError, match="calibration_p0 identities"):
         aggregate_required_task_p0(
-            [*items[:31], replace(items[0], item_id=f" {items[0].item_id} ")]
+            manifest,
+            production,
+            [
+                *items[:31],
+                replace(
+                    items[31],
+                    identity=replace(items[31].identity, task="math"),
+                ),
+            ],
         )
     with pytest.raises(ValueError, match="single required model"):
         aggregate_required_task_p0(
-            [*items[:31], replace(items[31], model_id=GRANITE_MODEL_ID)]
+            manifest,
+            production,
+            [*items[:31], replace(items[31], model_id=MINISTRAL_MODEL_ID)]
         )
-    with pytest.raises(ValueError, match="single required task"):
-        aggregate_required_task_p0([*items[:31], replace(items[31], task_id="MATH-500")])
     with pytest.raises(ValueError, match="single frozen scale"):
         aggregate_required_task_p0(
+            manifest,
+            production,
             [
                 *items[:31],
                 replace(
@@ -527,38 +681,67 @@ def test_required_task_p0_rejects_replay_mixed_identity_or_smaller_budget() -> N
         )
     with pytest.raises(ValueError, match="required production model"):
         aggregate_required_task_p0(
+            manifest,
+            production,
             [replace(value, model_id=QWEN_MODEL_ID) for value in items]
         )
 
 
-def test_item_identity_is_nonempty_bound_to_adapter_and_path_scale() -> None:
+def test_item_identity_is_manifest_bound_to_actual_encoded_batch_and_serializable() -> None:
     production, _model, prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+    production_item = manifest.pools["calibration_p0"][0]
     readout = ReadoutSpec.gold_log_likelihood()
-    with pytest.raises(ValueError, match="bound adapter model"):
+    result = production.evaluate_item(
+        manifest,
+        production_item,
+        prompt,
+        readout=readout,
+        scale=0.005,
+    )
+    encoded = production.whitebox.encode_supervised(
+        production_item.prompt,
+        production_item.gold,
+    )
+
+    assert result.identity.batch.input_ids == tuple(encoded.input_ids.tolist())
+    assert result.identity.batch.labels == tuple(encoded.labels.tolist())
+    assert result.identity.batch.attention_mask == tuple(encoded.attention_mask.tolist())
+    assert result.identity.batch.insert_index == encoded.insert_index
+    assert result.identity.batch.target_start == encoded.target_start
+    assert result.identity.batch.target_end == encoded.target_end
+    assert result.identity.batch.pre_answer_index == encoded.pre_answer_index
+    internal = result.identity.to_internal_record()
+    assert json.loads(json.dumps(internal))["batch"]["input_ids"] == list(
+        result.identity.batch.input_ids
+    )
+    public = result.identity.to_public_record()
+    assert "batch" not in public
+    assert "input_ids" not in json.dumps(public)
+
+    external = replace(production_item, item_id="manifest-external")
+    with pytest.raises(ValueError, match="calibration_p0"):
         production.evaluate_item(
-            _batch(),
+            manifest,
+            external,
             prompt,
             readout=readout,
-            item_id="math500-test-0001",
-            model_id=MINISTRAL_MODEL_ID,
-            task_id="MATH-500",
             scale=0.005,
         )
-    with pytest.raises(ValueError, match="non-empty item_id"):
+
+    with pytest.raises((TypeError, ValueError), match=r"ProductionItem|calibration_p0"):
         production.evaluate_item(
-            _batch(),
+            manifest,
+            _batch(),  # type: ignore[arg-type]
             prompt,
             readout=readout,
-            item_id=" ",
-            model_id=GRANITE_MODEL_ID,
-            task_id="MATH-500",
             scale=0.005,
         )
+
     with pytest.raises(ValueError, match="path scales"):
         summarize_item_paths(
-            item_id="math500-test-0001",
+            identity=result.identity,
             model_id=GRANITE_MODEL_ID,
-            task_id="MATH-500",
             scale=0.005,
             direct=_path("direct", passed=True, scale=0.01),
             propagated=_path("propagated", passed=True, scale=0.005),
@@ -930,11 +1113,16 @@ def test_direct_intervention_rejects_sequence_length_mismatch_before_projection(
 
 
 def test_path_summary_rejects_nonfinite_signals_even_when_controls_are_marked_passed() -> None:
+    production, _model, _prompt = _production_adapter()
+    manifest = _ecqa_manifest()
+    identity = production.bind_calibration_p0_item(
+        manifest,
+        manifest.pools["calibration_p0"][0],
+    )
     passing = _path("direct", passed=True)
     item = summarize_item_paths(
-        item_id="ecqa-test-0001",
+        identity=identity,
         model_id=GRANITE_MODEL_ID,
-        task_id="ECQA",
         scale=0.005,
         direct=replace(passing, positive_readout_delta=float("nan")),
         propagated=_path("propagated", passed=True),

@@ -22,6 +22,12 @@ from promptcontrollab.prompt_control_hf import (
     SupervisedBatch,
     WhiteBoxAdapter,
 )
+from promptcontrollab.prompt_control_production_data import (
+    ProductionItem,
+    ProductionManifest,
+    SourceCoordinate,
+    TaskName,
+)
 
 PRODUCTION_P0_SCALE_GRID = (0.0025, 0.005, 0.01, 0.02)
 P0_IDENTITY_TOLERANCE = 1e-5
@@ -107,12 +113,76 @@ class EffectiveCentralDisplacement:
 
 
 @dataclass(frozen=True)
+class P0BatchBinding:
+    """Exact immutable tokenizer output used to evaluate one production item."""
+
+    input_ids: tuple[int, ...]
+    attention_mask: tuple[int, ...]
+    labels: tuple[int, ...]
+    insert_index: int
+    target_start: int
+    target_end: int
+    pre_answer_index: int
+
+    def to_internal_record(self) -> dict[str, Any]:
+        """Return the full JSON-ready binding for the private evidence store."""
+
+        return {
+            "input_ids": list(self.input_ids),
+            "attention_mask": list(self.attention_mask),
+            "labels": list(self.labels),
+            "insert_index": self.insert_index,
+            "target_start": self.target_start,
+            "target_end": self.target_end,
+            "pre_answer_index": self.pre_answer_index,
+        }
+
+
+@dataclass(frozen=True)
+class P0ItemIdentity:
+    """Manifest-derived source identity bound to exact tokenized supervision."""
+
+    item_id: str
+    source: SourceCoordinate
+    task: TaskName
+    batch: P0BatchBinding
+
+    def to_internal_record(self) -> dict[str, Any]:
+        """Return the complete identity for internal, non-public evidence."""
+
+        return {
+            "item_id": self.item_id,
+            "source": {
+                "dataset_id": self.source.dataset_id,
+                "configuration": self.source.configuration,
+                "split": self.source.split,
+                "row_index": self.source.row_index,
+            },
+            "task": self.task,
+            "batch": self.batch.to_internal_record(),
+        }
+
+    def to_public_record(self) -> dict[str, Any]:
+        """Return public-safe coordinates without private token-level binding."""
+
+        return {
+            "item_id": self.item_id,
+            "source": {
+                "dataset_id": self.source.dataset_id,
+                "configuration": self.source.configuration,
+                "split": self.source.split,
+                "row_index": self.source.row_index,
+            },
+            "task": self.task,
+        }
+
+
+@dataclass(frozen=True)
 class P0ItemResult:
     """Fail-closed P0 result with direct and routing validity separated."""
 
-    item_id: str
+    identity: P0ItemIdentity
     model_id: str
-    task_id: str
     scale: float
     direct: P0PathCheck
     propagated: P0PathCheck
@@ -123,6 +193,18 @@ class P0ItemResult:
     state_readout_analysis_available: bool
     causal_routing_language_enabled: bool
     diagnostic_status: ProductionP0DiagnosticStatus
+
+    @property
+    def item_id(self) -> str:
+        """Expose the manifest-derived item id without accepting it at construction."""
+
+        return self.identity.item_id
+
+    @property
+    def task_id(self) -> str:
+        """Expose the public task label derived from the bound identity."""
+
+        return _public_task_id(self.identity.task)
 
 
 @dataclass(frozen=True)
@@ -582,6 +664,45 @@ class ProductionP0Adapter:
         self.projection_chunk_size = int(projection_chunk_size)
         self.qwen_gradient_checkpointing = bool(qwen_gradient_checkpointing)
 
+    def _bind_calibration_p0_item(
+        self,
+        manifest: ProductionManifest,
+        item: ProductionItem,
+    ) -> tuple[P0ItemIdentity, SupervisedBatch]:
+        if not isinstance(manifest, ProductionManifest):
+            raise TypeError("production P0 requires a verified ProductionManifest")
+        if not isinstance(item, ProductionItem):
+            raise TypeError("production P0 requires a ProductionItem")
+        if self.whitebox.model_id not in manifest.model_ids:
+            raise ValueError("bound adapter model is outside the production manifest")
+        calibration_items = manifest.pools["calibration_p0"]
+        matches = tuple(
+            expected for expected in calibration_items if expected.item_id == item.item_id
+        )
+        if len(matches) != 1 or item != matches[0]:
+            raise ValueError(
+                "production item must exactly match one calibration_p0 manifest member"
+            )
+        batch = self.whitebox.encode_supervised(item.prompt, item.gold)
+        identity = P0ItemIdentity(
+            item_id=item.item_id,
+            source=item.source,
+            task=item.task,
+            batch=_batch_binding_from_supervised(batch),
+        )
+        _validate_bound_identity(identity)
+        return identity, batch
+
+    def bind_calibration_p0_item(
+        self,
+        manifest: ProductionManifest,
+        item: ProductionItem,
+    ) -> P0ItemIdentity:
+        """Bind one verified calibration-P0 item to this adapter's tokenizer output."""
+
+        identity, _batch = self._bind_calibration_p0_item(manifest, item)
+        return identity
+
     @contextmanager
     def _checkpoint_scope(self) -> Any:
         if not self.qwen_gradient_checkpointing:
@@ -916,27 +1037,17 @@ class ProductionP0Adapter:
 
     def evaluate_item(
         self,
-        batch: SupervisedBatch,
+        manifest: ProductionManifest,
+        item: ProductionItem,
         soft_prompt: Any,
         *,
         readout: ReadoutSpec,
-        item_id: str,
-        model_id: str,
-        task_id: str,
         scale: float,
     ) -> P0ItemResult:
         """Evaluate direct and propagated numerical controls for one item."""
 
-        if model_id != self.whitebox.model_id:
-            raise ValueError("P0 model_id must equal the bound adapter model")
-        _validate_p0_identity(
-            item_id=item_id,
-            model_id=model_id,
-            task_id=task_id,
-            scale=scale,
-        )
-        if float(scale) not in PRODUCTION_P0_SCALE_GRID:
-            raise ValueError("production P0 scale must belong to the fixed scale grid")
+        _validate_p0_model_and_scale(model_id=self.whitebox.model_id, scale=scale)
+        identity, batch = self._bind_calibration_p0_item(manifest, item)
         baseline = self.forward(batch, soft_prompt, readout=readout)
         direct = self._evaluate_path(
             batch,
@@ -957,9 +1068,8 @@ class ProductionP0Adapter:
         finite_signals = _forward_result_is_finite(baseline)
         prompt_nonzero = bool(baseline.prompt_gradient.float().norm().item() > 0.0)
         return summarize_item_paths(
-            item_id=item_id,
-            model_id=model_id,
-            task_id=task_id,
+            identity=identity,
+            model_id=self.whitebox.model_id,
             scale=scale,
             direct=direct,
             propagated=propagated,
@@ -1176,9 +1286,8 @@ def _path_numerically_valid(path: P0PathCheck) -> bool:
 
 def summarize_item_paths(
     *,
-    item_id: str,
+    identity: P0ItemIdentity,
     model_id: str,
-    task_id: str,
     scale: float,
     direct: P0PathCheck,
     propagated: P0PathCheck,
@@ -1187,12 +1296,8 @@ def summarize_item_paths(
 ) -> P0ItemResult:
     """Apply fail-closed item semantics without conflating route and readout validity."""
 
-    canonical_task = _validate_p0_identity(
-        item_id=item_id,
-        model_id=model_id,
-        task_id=task_id,
-        scale=scale,
-    )
+    _validate_bound_identity(identity)
+    _validate_p0_model_and_scale(model_id=model_id, scale=scale)
     if direct.path != "direct" or propagated.path != "propagated":
         raise ValueError("P0 item paths must be direct then propagated")
     if direct.scale != float(scale) or propagated.scale != float(scale):
@@ -1202,9 +1307,8 @@ def summarize_item_paths(
     )
     propagated_pass = bool(direct_pass and _path_numerically_valid(propagated))
     return P0ItemResult(
-        item_id=item_id.strip(),
+        identity=identity,
         model_id=model_id,
-        task_id=canonical_task,
         scale=float(scale),
         direct=direct,
         propagated=propagated,
@@ -1218,65 +1322,178 @@ def summarize_item_paths(
     )
 
 
-def _canonical_task_id(task_id: str) -> str:
-    if not isinstance(task_id, str):
-        raise ValueError("P0 task_id must be ECQA or MATH-500")
-    collapsed = task_id.strip().upper().replace("_", "").replace("-", "")
-    canonical = {"ECQA": "ECQA", "MATH500": "MATH-500"}.get(collapsed)
-    if canonical is None:
-        raise ValueError("P0 task_id must be ECQA or MATH-500")
-    return canonical
+def _public_task_id(task: TaskName) -> str:
+    return "ECQA" if task == "ecqa" else "MATH-500"
 
 
-def _validate_p0_identity(
+def _validate_p0_model_and_scale(
     *,
-    item_id: str,
     model_id: str,
-    task_id: str,
     scale: float,
-) -> str:
-    if not isinstance(item_id, str) or not item_id.strip():
-        raise ValueError("P0 result requires a non-empty item_id")
+) -> None:
     if model_id not in {GRANITE_MODEL_ID, MINISTRAL_MODEL_ID, QWEN_MODEL_ID}:
         raise ValueError("P0 result model_id is not an official production model")
-    canonical_task = _canonical_task_id(task_id)
     if isinstance(scale, bool) or not isinstance(scale, (int, float)):
         raise ValueError("P0 result scale must be a frozen numeric scale")
     if float(scale) not in PRODUCTION_P0_SCALE_GRID:
         raise ValueError("P0 result scale must belong to the frozen scale grid")
-    return canonical_task
+
+
+def _integer_tensor_values(tensor: Any, *, name: str) -> tuple[int, ...]:
+    torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+    if not isinstance(tensor, torch.Tensor) or tensor.ndim != 1:
+        raise ValueError(f"production {name} must be a one-dimensional tensor")
+    if torch.is_floating_point(tensor) or tensor.dtype is torch.bool:
+        raise ValueError(f"production {name} must use an integer dtype")
+    values = tensor.detach().cpu().tolist()
+    if not isinstance(values, list) or any(
+        isinstance(value, bool) or not isinstance(value, int) for value in values
+    ):
+        raise ValueError(f"production {name} must contain integer values")
+    return tuple(int(value) for value in values)
+
+
+def _batch_binding_from_supervised(batch: SupervisedBatch) -> P0BatchBinding:
+    if not isinstance(batch, SupervisedBatch):
+        raise TypeError("production item encoding must return SupervisedBatch")
+    input_ids = _integer_tensor_values(batch.input_ids, name="input_ids")
+    attention_mask = _integer_tensor_values(batch.attention_mask, name="attention_mask")
+    labels = _integer_tensor_values(batch.labels, name="labels")
+    length = len(input_ids)
+    if length == 0 or len(attention_mask) != length or len(labels) != length:
+        raise ValueError("production batch tensors must have one equal non-zero length")
+    if any(value != 1 for value in attention_mask):
+        raise ValueError("unbatched production item attention_mask must contain only ones")
+    boundaries = (
+        batch.insert_index,
+        batch.target_start,
+        batch.target_end,
+        batch.pre_answer_index,
+    )
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in boundaries):
+        raise ValueError("production batch boundaries must be integers")
+    if not 0 <= batch.insert_index < batch.target_start < batch.target_end <= length:
+        raise ValueError("production batch boundaries are inconsistent")
+    if batch.pre_answer_index != batch.target_start - 1:
+        raise ValueError("production pre-answer boundary is inconsistent")
+    for index, (input_id, label) in enumerate(zip(input_ids, labels, strict=True)):
+        if batch.target_start <= index < batch.target_end:
+            if label != input_id:
+                raise ValueError("production target labels must equal supervised token ids")
+        elif label != -100:
+            raise ValueError("production non-target labels must remain masked")
+    return P0BatchBinding(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        labels=labels,
+        insert_index=batch.insert_index,
+        target_start=batch.target_start,
+        target_end=batch.target_end,
+        pre_answer_index=batch.pre_answer_index,
+    )
+
+
+def _validate_bound_identity(identity: P0ItemIdentity) -> None:
+    if not isinstance(identity, P0ItemIdentity):
+        raise TypeError("production P0 result requires a bound P0ItemIdentity")
+    if not isinstance(identity.item_id, str) or not identity.item_id.strip():
+        raise ValueError("bound P0 identity requires a non-empty item_id")
+    if identity.item_id != identity.item_id.strip():
+        raise ValueError("bound P0 identity item_id must be canonical")
+    if identity.task not in {"ecqa", "math"}:
+        raise ValueError("bound P0 identity task must be ecqa or math")
+    source = identity.source
+    if not isinstance(source, SourceCoordinate):
+        raise TypeError("bound P0 identity requires a complete SourceCoordinate")
+    if not source.dataset_id or not source.split:
+        raise ValueError("bound P0 source coordinate is incomplete")
+    if source.configuration is not None and not isinstance(source.configuration, str):
+        raise ValueError("bound P0 source configuration must be text or null")
+    if (
+        isinstance(source.row_index, bool)
+        or not isinstance(source.row_index, int)
+        or source.row_index < 0
+    ):
+        raise ValueError("bound P0 source row index must be non-negative")
+    if not isinstance(identity.batch, P0BatchBinding):
+        raise TypeError("bound P0 identity requires an immutable batch binding")
+    binding = identity.batch
+    length = len(binding.input_ids)
+    if length == 0 or len(binding.attention_mask) != length or len(binding.labels) != length:
+        raise ValueError("bound P0 batch sequences must have one equal non-zero length")
+    if any(value != 1 for value in binding.attention_mask):
+        raise ValueError("bound P0 attention mask must contain only ones")
+    if not (
+        0
+        <= binding.insert_index
+        < binding.target_start
+        < binding.target_end
+        <= length
+    ):
+        raise ValueError("bound P0 batch boundaries are inconsistent")
+    if binding.pre_answer_index != binding.target_start - 1:
+        raise ValueError("bound P0 pre-answer boundary is inconsistent")
+    for index, (input_id, label) in enumerate(
+        zip(binding.input_ids, binding.labels, strict=True)
+    ):
+        if any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in (input_id, binding.attention_mask[index], label)
+        ):
+            raise ValueError("bound P0 batch sequences must contain integers")
+        if binding.target_start <= index < binding.target_end:
+            if label != input_id:
+                raise ValueError("bound P0 target labels must equal input ids")
+        elif label != -100:
+            raise ValueError("bound P0 non-target labels must remain masked")
 
 
 def aggregate_required_task_p0(
+    manifest: ProductionManifest,
+    adapter: ProductionP0Adapter,
     items: list[P0ItemResult] | tuple[P0ItemResult, ...],
 ) -> RequiredTaskP0Result:
     """Require exactly 32/32 direct passes for a required model-task cell."""
 
     expected_items = 32
+    if not isinstance(manifest, ProductionManifest):
+        raise TypeError("required P0 aggregation needs a verified ProductionManifest")
+    if not isinstance(adapter, ProductionP0Adapter):
+        raise TypeError("required P0 aggregation needs a ProductionP0Adapter")
     if len(items) != expected_items:
         raise ValueError("required model-task P0 aggregation requires exactly 32 items")
-    item_ids = [item.item_id for item in items]
-    if any(not isinstance(item_id, str) or not item_id.strip() for item_id in item_ids):
-        raise ValueError("required P0 aggregation rejects anonymous item results")
-    normalized_item_ids = [item_id.strip() for item_id in item_ids]
-    if len(set(normalized_item_ids)) != expected_items:
-        raise ValueError("required P0 aggregation needs 32 unique item_id values")
     models = {item.model_id for item in items}
     if len(models) != 1:
         raise ValueError("required P0 aggregation needs a single required model")
     model_id = next(iter(models))
     if model_id not in {GRANITE_MODEL_ID, MINISTRAL_MODEL_ID}:
         raise ValueError("required production model must be Granite or Ministral")
-    tasks = {_canonical_task_id(item.task_id) for item in items}
-    if len(tasks) != 1:
-        raise ValueError("required P0 aggregation needs a single required task")
-    task_id = next(iter(tasks))
+    if model_id != adapter.whitebox.model_id:
+        raise ValueError("required P0 results must match the bound production adapter")
     scales = {float(item.scale) for item in items}
     if len(scales) != 1:
         raise ValueError("required P0 aggregation needs a single frozen scale")
     scale = next(iter(scales))
     if scale not in PRODUCTION_P0_SCALE_GRID:
         raise ValueError("required P0 aggregation scale is outside the frozen grid")
+    expected_identities = tuple(
+        adapter.bind_calibration_p0_item(manifest, manifest_item)
+        for manifest_item in manifest.pools["calibration_p0"]
+    )
+    if len(expected_identities) != expected_items:
+        raise ValueError("verified calibration_p0 manifest must contain exactly 32 items")
+    actual_identities = tuple(item.identity for item in items)
+    for identity in actual_identities:
+        _validate_bound_identity(identity)
+    if (
+        len(set(actual_identities)) != expected_items
+        or set(actual_identities) != set(expected_identities)
+        or {identity.item_id for identity in actual_identities}
+        != {identity.item_id for identity in expected_identities}
+    ):
+        raise ValueError(
+            "required P0 results must exactly match the 32 calibration_p0 identities"
+        )
     for item in items:
         if item.direct.path != "direct" or item.propagated.path != "propagated":
             raise ValueError("required P0 aggregation found invalid path identities")
@@ -1295,7 +1512,7 @@ def aggregate_required_task_p0(
         status = "INVALID"
     return RequiredTaskP0Result(
         model_id=model_id,
-        task_id=task_id,
+        task_id=_public_task_id(manifest.task),
         scale=scale,
         item_count=len(items),
         expected_items=expected_items,
