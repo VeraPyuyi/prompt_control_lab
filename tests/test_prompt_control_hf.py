@@ -138,6 +138,7 @@ class FakeBackbone(torch.nn.Module):  # type: ignore[name-defined,misc]
         self.embed_tokens = torch.nn.Embedding(257, hidden_size)
         self.layers = torch.nn.ModuleList([FakeLayer(hidden_size) for _ in range(layers)])
         self.forward_calls: list[dict[str, Any]] = []
+        self.last_inputs_embeds: Any | None = None
         self.cache_enabled = True
 
     def forward(
@@ -156,6 +157,8 @@ class FakeBackbone(torch.nn.Module):  # type: ignore[name-defined,misc]
         input_kind = "input_ids" if input_ids is not None else "inputs_embeds"
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+        elif past_key_values is None:
+            self.last_inputs_embeds = inputs_embeds.detach().clone()
         previous_length = past_key_values.get_seq_length() if past_key_values is not None else 0
         sequence_length = int(inputs_embeds.shape[1])
         expected_attention_length = previous_length + sequence_length
@@ -557,6 +560,58 @@ def test_forward_projects_only_supervised_prediction_positions() -> None:
         rtol=1e-5,
         atol=1e-7,
     )
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("placement", "first_prompt_index", "second_prompt_index"),
+    [
+        ("prefix", "insert", None),
+        ("pre_answer", "target", None),
+        ("split_4_4", "insert", "target_plus_four"),
+    ],
+)
+def test_repair_prompt_placement_preserves_rows_and_supervision_alignment(
+    placement: str,
+    first_prompt_index: str,
+    second_prompt_index: str | None,
+) -> None:
+    model = GraniteForCausalLM()
+    adapter = create_whitebox_adapter(GRANITE_MODEL_ID, model, FakeTokenizer())
+    batch = adapter.encode_supervised("Pick", "ABC")
+    prompt = torch.arange(48, dtype=torch.float32).reshape(8, 6)
+
+    result = adapter.forward_soft_prompt(
+        batch,
+        prompt,
+        readout=ReadoutSpec.gold_log_likelihood(),
+        prompt_placement=placement,
+    )
+
+    captured = model.model.last_inputs_embeds
+    assert captured is not None
+    first_index = batch.insert_index if first_prompt_index == "insert" else batch.target_start
+    torch.testing.assert_close(captured[0, first_index : first_index + 4], prompt[:4])
+    if second_prompt_index == "target_plus_four":
+        second_index = batch.target_start + 4
+        torch.testing.assert_close(captured[0, second_index : second_index + 4], prompt[4:])
+    else:
+        torch.testing.assert_close(captured[0, first_index : first_index + 8], prompt)
+    assert result.shifted_pre_answer_index == batch.pre_answer_index + 8
+    assert result.prompt_gradient.shape == prompt.shape
+
+
+def test_split_repair_placement_requires_eight_prompt_rows() -> None:
+    adapter = create_whitebox_adapter(GRANITE_MODEL_ID, GraniteForCausalLM(), FakeTokenizer())
+    batch = adapter.encode_supervised("Pick", "A")
+    prompt = adapter.initialize_soft_prompt(prompt_length=4, seed=1101)
+
+    with pytest.raises(ValueError, match="exactly eight"):
+        adapter.forward_soft_prompt(
+            batch,
+            prompt,
+            readout=ReadoutSpec.gold_log_likelihood(),
+            prompt_placement="split_4_4",
+        )
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]

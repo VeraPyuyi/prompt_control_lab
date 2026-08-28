@@ -31,6 +31,9 @@ from promptcontrollab.prompt_control_pilot_runtime import (
     system_host_capacity,
     to_shared_gpu_reading,
 )
+from promptcontrollab.prompt_control_production_analysis_executor import (
+    ProductionAnalysisWorkerResult,
+)
 from promptcontrollab.prompt_control_production_data import (
     build_production_manifest,
     load_production_source_rows,
@@ -38,6 +41,9 @@ from promptcontrollab.prompt_control_production_data import (
 from promptcontrollab.prompt_control_production_executor import (
     ProductionEvidenceStore,
     ProductionP0WorkerResult,
+)
+from promptcontrollab.prompt_control_production_repair_executor import (
+    ProductionRepairWorkerResult,
 )
 from promptcontrollab.prompt_control_production_training import (
     ProductionTrainingWorkerResult,
@@ -177,7 +183,7 @@ class ProductionWorkerLaunch:
     out_dir: Path
     python_executable: Path | None = None
     resource_attempt: int = 0
-    stage: Literal["P0", "TRAINING"] = "P0"
+    stage: Literal["P0", "TRAINING", "ANALYSIS", "REPAIR"] = "P0"
 
     def __post_init__(self) -> None:
         if self.model_id not in (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS):
@@ -186,7 +192,7 @@ class ProductionWorkerLaunch:
             raise ValueError("production launch GPU index must be non-negative")
         if self.resource_attempt not in {0, 1}:
             raise ValueError("production resource attempt must be 0 or 1")
-        if self.stage not in {"P0", "TRAINING"}:
+        if self.stage not in {"P0", "TRAINING", "ANALYSIS", "REPAIR"}:
             raise ValueError("production worker stage is invalid")
         for name in ("evidence_dir", "asset_dir", "spec_path", "out_dir"):
             if not cast(Path, getattr(self, name)).is_absolute():
@@ -211,9 +217,7 @@ class ProductionWorkerLaunch:
 @dataclass(frozen=True)
 class ProductionSupervisorDependencies:
     prepare_assets: Callable[[], None]
-    acquire_leases: Callable[
-        [int, tuple[int, ...]], Sequence[ProductionSupervisorLease]
-    ]
+    acquire_leases: Callable[[int, tuple[int, ...]], Sequence[ProductionSupervisorLease]]
     inspect_worker: Callable[[str], ProductionWorkerOutcome | None]
     run_worker: Callable[[ProductionWorkerLaunch], ProductionWorkerOutcome]
     merge_worker_evidence: Callable[
@@ -223,9 +227,27 @@ class ProductionSupervisorDependencies:
 
 @dataclass(frozen=True)
 class ProductionTrainingSupervisorDependencies:
-    acquire_leases: Callable[
-        [int, tuple[int, ...]], Sequence[ProductionSupervisorLease]
+    acquire_leases: Callable[[int, tuple[int, ...]], Sequence[ProductionSupervisorLease]]
+    inspect_worker: Callable[[str], ProductionWorkerOutcome | None]
+    run_worker: Callable[[ProductionWorkerLaunch], ProductionWorkerOutcome]
+    merge_worker_evidence: Callable[
+        [dict[str, ProductionWorkerOutcome | None]], Mapping[str, object]
     ]
+
+
+@dataclass(frozen=True)
+class ProductionAnalysisSupervisorDependencies:
+    acquire_leases: Callable[[int, tuple[int, ...]], Sequence[ProductionSupervisorLease]]
+    inspect_worker: Callable[[str], ProductionWorkerOutcome | None]
+    run_worker: Callable[[ProductionWorkerLaunch], ProductionWorkerOutcome]
+    merge_worker_evidence: Callable[
+        [dict[str, ProductionWorkerOutcome | None]], Mapping[str, object]
+    ]
+
+
+@dataclass(frozen=True)
+class ProductionRepairSupervisorDependencies:
+    acquire_leases: Callable[[int, tuple[int, ...]], Sequence[ProductionSupervisorLease]]
     inspect_worker: Callable[[str], ProductionWorkerOutcome | None]
     run_worker: Callable[[ProductionWorkerLaunch], ProductionWorkerOutcome]
     merge_worker_evidence: Callable[
@@ -282,9 +304,7 @@ def resolve_production_worker_context(
     expected_evidence = (
         spec.evidence_dir.resolve(strict=False) / "model_shards" / model_slug(model_id)
     ).resolve(strict=False)
-    evidence_dir = Path(cast(str, values["PCL_PRODUCTION_EVIDENCE_DIR"])).resolve(
-        strict=False
-    )
+    evidence_dir = Path(cast(str, values["PCL_PRODUCTION_EVIDENCE_DIR"])).resolve(strict=False)
     expected_assets = (spec.evidence_dir.resolve(strict=False).parent / "assets").resolve(
         strict=False
     )
@@ -378,9 +398,7 @@ def run_production_p0_supervisor(
             outcome = round_results[model_id]
             outcomes[model_id] = outcome
             attempts[model_id] = max(attempts[model_id], outcome.attempts_consumed)
-            retryable_failure = (
-                outcome.failure_kind in _RETRYABLE and attempts[model_id] < 2
-            )
+            retryable_failure = outcome.failure_kind in _RETRYABLE and attempts[model_id] < 2
             if outcome.lifecycle_status == "PREEMPTED" or retryable_failure:
                 pinned[model_id] = launches[model_id].gpu_index
                 next_pending.append(model_id)
@@ -423,9 +441,7 @@ def run_production_p0_supervisor(
                 conditional_leases,
                 {conditional_id: launch},
             )[conditional_id]
-            attempts[conditional_id] = max(
-                attempts[conditional_id], conditional.attempts_consumed
-            )
+            attempts[conditional_id] = max(attempts[conditional_id], conditional.attempts_consumed)
             if conditional.lifecycle_status == "PREEMPTED":
                 pinned[conditional_id] = launch.gpu_index
                 conditional = None
@@ -514,6 +530,8 @@ def run_production_training_supervisor(
         outcomes=outcomes,
         acquire_leases=deps.acquire_leases,
         run_worker=deps.run_worker,
+        stage="TRAINING",
+        waiting_reason="required_training_waiting_for_shared_capacity",
     )
     if result is not None:
         return result
@@ -536,6 +554,150 @@ def run_production_training_supervisor(
     )
 
 
+def run_production_analysis_supervisor(
+    spec: ProductionSupervisorSpec,
+    *,
+    spec_path: Path,
+    out_dir: Path,
+    dependencies: ProductionAnalysisSupervisorDependencies | None = None,
+) -> ProductionSupervisorResult:
+    """Run the two required analysis workers after canonical training completion."""
+
+    _validate_supervisor_spec(spec)
+    if spec.evidence_dir is None:
+        raise ValueError("production analysis supervisor requires evidence_dir")
+    canonical_root = spec.evidence_dir.resolve(strict=False)
+    canonical_status = ProductionEvidenceStore.open(canonical_root).read_status()
+    if canonical_status.get("phase") not in {
+        "TRAINING_REQUIRED_COMPLETE",
+        "TRAINING_ALL_COMPLETE",
+        "ANALYSIS_REQUIRED_COMPLETE",
+        "ANALYSIS_ALL_COMPLETE",
+    }:
+        raise ValueError("production analysis supervisor requires canonical training completion")
+    if dependencies is None:
+        runtime = _DefaultProductionSupervisorRuntime(
+            spec,
+            spec_path=spec_path.resolve(strict=False),
+            out_dir=out_dir.resolve(strict=False),
+        )
+        deps = ProductionAnalysisSupervisorDependencies(
+            acquire_leases=runtime.acquire_leases,
+            inspect_worker=runtime.inspect_analysis_worker,
+            run_worker=runtime.run_worker,
+            merge_worker_evidence=runtime.merge_analysis_worker_evidence,
+        )
+    else:
+        deps = dependencies
+    outcomes: dict[str, ProductionWorkerOutcome | None] = {
+        model_id: deps.inspect_worker(model_id)
+        for model_id in (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS)
+    }
+    result = _run_required_stage(
+        spec,
+        spec_path=spec_path,
+        out_dir=out_dir,
+        asset_root=canonical_root.parent / "assets",
+        worker_root=canonical_root / "model_shards",
+        outcomes=outcomes,
+        acquire_leases=deps.acquire_leases,
+        run_worker=deps.run_worker,
+        stage="ANALYSIS",
+        waiting_reason="required_analysis_waiting_for_shared_capacity",
+    )
+    if result is not None:
+        return result
+    merged = dict(deps.merge_worker_evidence(outcomes))
+    scientific = str(merged.get("scientific_status"))
+    conditional_status = str(merged.get("conditional_status"))
+    reason = str(merged.get("reason"))
+    if merged.get("lifecycle_status") != "COMPLETE" or scientific not in {
+        "INVALID",
+        "INCONCLUSIVE",
+    }:
+        raise ValueError("production analysis merge returned an invalid status")
+    return ProductionSupervisorResult(
+        required_terminal=True,
+        conditional_terminal=_terminal_or_exhausted(outcomes[V3_CONDITIONAL_MODEL_IDS[0]]),
+        lifecycle_status="COMPLETE",
+        scientific_status=cast(Literal["INVALID", "INCONCLUSIVE"], scientific),
+        conditional_status=conditional_status,
+        reason=reason,
+    )
+
+
+def run_production_repair_supervisor(
+    spec: ProductionSupervisorSpec,
+    *,
+    spec_path: Path,
+    out_dir: Path,
+    dependencies: ProductionRepairSupervisorDependencies | None = None,
+) -> ProductionSupervisorResult:
+    """Run the two required first-stage repair workers after analysis."""
+
+    _validate_supervisor_spec(spec)
+    if spec.evidence_dir is None:
+        raise ValueError("production repair supervisor requires evidence_dir")
+    canonical_root = spec.evidence_dir.resolve(strict=False)
+    canonical_status = ProductionEvidenceStore.open(canonical_root).read_status()
+    if canonical_status.get("phase") not in {
+        "ANALYSIS_REQUIRED_COMPLETE",
+        "ANALYSIS_ALL_COMPLETE",
+        "REPAIR_REQUIRED_COMPLETE",
+        "REPAIR_ALL_COMPLETE",
+    }:
+        raise ValueError("production repair supervisor requires canonical analysis completion")
+    if dependencies is None:
+        runtime = _DefaultProductionSupervisorRuntime(
+            spec,
+            spec_path=spec_path.resolve(strict=False),
+            out_dir=out_dir.resolve(strict=False),
+        )
+        deps = ProductionRepairSupervisorDependencies(
+            acquire_leases=runtime.acquire_leases,
+            inspect_worker=runtime.inspect_repair_worker,
+            run_worker=runtime.run_worker,
+            merge_worker_evidence=runtime.merge_repair_worker_evidence,
+        )
+    else:
+        deps = dependencies
+    outcomes: dict[str, ProductionWorkerOutcome | None] = {
+        model_id: deps.inspect_worker(model_id)
+        for model_id in (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS)
+    }
+    result = _run_required_stage(
+        spec,
+        spec_path=spec_path,
+        out_dir=out_dir,
+        asset_root=canonical_root.parent / "assets",
+        worker_root=canonical_root / "model_shards",
+        outcomes=outcomes,
+        acquire_leases=deps.acquire_leases,
+        run_worker=deps.run_worker,
+        stage="REPAIR",
+        waiting_reason="required_repair_waiting_for_shared_capacity",
+    )
+    if result is not None:
+        return result
+    merged = dict(deps.merge_worker_evidence(outcomes))
+    scientific = str(merged.get("scientific_status"))
+    conditional_status = str(merged.get("conditional_status"))
+    reason = str(merged.get("reason"))
+    if merged.get("lifecycle_status") != "COMPLETE" or scientific not in {
+        "INVALID",
+        "INCONCLUSIVE",
+    }:
+        raise ValueError("production repair merge returned an invalid status")
+    return ProductionSupervisorResult(
+        required_terminal=True,
+        conditional_terminal=_terminal_or_exhausted(outcomes[V3_CONDITIONAL_MODEL_IDS[0]]),
+        lifecycle_status="COMPLETE",
+        scientific_status=cast(Literal["INVALID", "INCONCLUSIVE"], scientific),
+        conditional_status=conditional_status,
+        reason=reason,
+    )
+
+
 def _run_required_stage(
     spec: ProductionSupervisorSpec,
     *,
@@ -544,10 +706,10 @@ def _run_required_stage(
     asset_root: Path,
     worker_root: Path,
     outcomes: dict[str, ProductionWorkerOutcome | None],
-    acquire_leases: Callable[
-        [int, tuple[int, ...]], Sequence[ProductionSupervisorLease]
-    ],
+    acquire_leases: Callable[[int, tuple[int, ...]], Sequence[ProductionSupervisorLease]],
     run_worker: Callable[[ProductionWorkerLaunch], ProductionWorkerOutcome],
+    stage: Literal["TRAINING", "ANALYSIS", "REPAIR"],
+    waiting_reason: str,
 ) -> ProductionSupervisorResult | None:
     del spec
     attempts: dict[str, int] = {}
@@ -572,7 +734,7 @@ def _run_required_stage(
                 lifecycle_status="PREEMPTED" if preferred else "QUEUED",
                 scientific_status="INCONCLUSIVE",
                 conditional_status="QUEUED",
-                reason="required_training_waiting_for_shared_capacity",
+                reason=waiting_reason,
             )
         selected = selected[: len(leases)]
         launches = {
@@ -584,7 +746,7 @@ def _run_required_stage(
                 spec_path=spec_path.resolve(strict=False),
                 out_dir=out_dir.resolve(strict=False),
                 resource_attempt=min(attempts[model_id], 1),
-                stage="TRAINING",
+                stage=stage,
             )
             for model_id, lease in zip(selected, leases, strict=True)
         }
@@ -703,6 +865,52 @@ def outcome_from_worker_result(
 
 def outcome_from_training_result(
     result: ProductionTrainingWorkerResult,
+    *,
+    attempts_consumed: int,
+) -> ProductionWorkerOutcome:
+    if result.lifecycle_status == "COMPLETE":
+        return ProductionWorkerOutcome.complete(
+            result.model_id,
+            scientific_status=result.scientific_status,
+            reason=result.reason,
+            attempts_consumed=attempts_consumed,
+        )
+    if result.lifecycle_status == "PREEMPTED":
+        return ProductionWorkerOutcome.preempted(result.model_id, result.reason)
+    return ProductionWorkerOutcome.failed(
+        result.model_id,
+        failure_kind=result.failure_kind,
+        scientific_status=result.scientific_status,
+        reason=result.reason,
+        attempts_consumed=attempts_consumed,
+    )
+
+
+def outcome_from_analysis_result(
+    result: ProductionAnalysisWorkerResult,
+    *,
+    attempts_consumed: int,
+) -> ProductionWorkerOutcome:
+    if result.lifecycle_status == "COMPLETE":
+        return ProductionWorkerOutcome.complete(
+            result.model_id,
+            scientific_status=result.scientific_status,
+            reason=result.reason,
+            attempts_consumed=attempts_consumed,
+        )
+    if result.lifecycle_status == "PREEMPTED":
+        return ProductionWorkerOutcome.preempted(result.model_id, result.reason)
+    return ProductionWorkerOutcome.failed(
+        result.model_id,
+        failure_kind=result.failure_kind,
+        scientific_status=result.scientific_status,
+        reason=result.reason,
+        attempts_consumed=attempts_consumed,
+    )
+
+
+def outcome_from_repair_result(
+    result: ProductionRepairWorkerResult,
     *,
     attempts_consumed: int,
 ) -> ProductionWorkerOutcome:
@@ -885,9 +1093,7 @@ def merge_production_p0_worker_shards(
         else "INCONCLUSIVE"
     )
     conditional = outcomes.get(V3_CONDITIONAL_MODEL_IDS[0])
-    conditional_status = (
-        "QUEUED" if conditional is None else conditional.lifecycle_status
-    )
+    conditional_status = "QUEUED" if conditional is None else conditional.lifecycle_status
     reason = "required_p0_invalid" if scientific == "INVALID" else "required_p0_complete"
     canonical.update_status(
         lifecycle_status="COMPLETE",
@@ -966,9 +1172,7 @@ def merge_production_training_worker_shards(
         scientific_status=scientific,
         reason=reason,
         phase=(
-            "TRAINING_ALL_COMPLETE"
-            if conditional is not None
-            else "TRAINING_REQUIRED_COMPLETE"
+            "TRAINING_ALL_COMPLETE" if conditional is not None else "TRAINING_REQUIRED_COMPLETE"
         ),
         progress={
             "merged_records": len(canonical.read_records()),
@@ -977,6 +1181,152 @@ def merge_production_training_worker_shards(
             "models": model_summaries,
             "conditional_status": conditional_status,
         },
+    )
+    return {
+        "lifecycle_status": "COMPLETE",
+        "scientific_status": scientific,
+        "conditional_status": conditional_status,
+        "reason": reason,
+    }
+
+
+def merge_production_analysis_worker_shards(
+    spec: ProductionSupervisorSpec,
+    outcomes: Mapping[str, ProductionWorkerOutcome | None],
+) -> Mapping[str, object]:
+    """Merge terminal analysis rows while retaining Pilot-level claim boundaries."""
+
+    if spec.evidence_dir is None:
+        raise ValueError("production analysis merge requires evidence_dir")
+    canonical = ProductionEvidenceStore.open(spec.evidence_dir.resolve(strict=False))
+    worker_root = canonical.root / "model_shards"
+    model_summaries: JsonDict = {}
+    for model_id in (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS):
+        outcome = outcomes.get(model_id)
+        if outcome is None:
+            model_summaries[model_id] = {
+                "status": "QUEUED",
+                "reason": "conditional_not_blocking",
+            }
+            continue
+        shard = ProductionEvidenceStore.open(worker_root / model_slug(model_id))
+        _validate_worker_protocol(
+            shard.protocol_path,
+            canonical_protocol=spec.protocol_dict(),
+            model_id=model_id,
+        )
+        for record in shard.read_records():
+            coordinate = record.get("record_coordinate")
+            if not isinstance(coordinate, list):
+                raise ValueError("production analysis record coordinate is invalid")
+            canonical.append_unique_record(cast(list[str], coordinate), record)
+        status = shard.read_status()
+        model_summaries[model_id] = {
+            "lifecycle_status": outcome.lifecycle_status,
+            "scientific_status": outcome.scientific_status,
+            "reason": outcome.reason,
+            "phase": status["phase"],
+            "summary": status["summary"],
+        }
+    required = [outcomes.get(model_id) for model_id in V3_REQUIRED_MODEL_IDS]
+    if any(outcome is None or not _terminal_or_exhausted(outcome) for outcome in required):
+        raise ValueError("production analysis merge requires terminal required workers")
+    scientific: Literal["INVALID", "INCONCLUSIVE"] = (
+        "INVALID"
+        if any(
+            cast(ProductionWorkerOutcome, outcome).scientific_status == "INVALID"
+            for outcome in required
+        )
+        else "INCONCLUSIVE"
+    )
+    conditional = outcomes.get(V3_CONDITIONAL_MODEL_IDS[0])
+    conditional_status = "QUEUED" if conditional is None else conditional.lifecycle_status
+    reason = (
+        "required_analysis_invalid"
+        if scientific == "INVALID"
+        else "required_analysis_complete_repair_not_started"
+    )
+    canonical.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status=scientific,
+        reason=reason,
+        phase=(
+            "ANALYSIS_ALL_COMPLETE" if conditional is not None else "ANALYSIS_REQUIRED_COMPLETE"
+        ),
+        progress={"merged_records": len(canonical.read_records())},
+        summary={"models": model_summaries, "conditional_status": conditional_status},
+    )
+    return {
+        "lifecycle_status": "COMPLETE",
+        "scientific_status": scientific,
+        "conditional_status": conditional_status,
+        "reason": reason,
+    }
+
+
+def merge_production_repair_worker_shards(
+    spec: ProductionSupervisorSpec,
+    outcomes: Mapping[str, ProductionWorkerOutcome | None],
+) -> Mapping[str, object]:
+    """Merge first-stage repair results without elevating scientific status."""
+
+    if spec.evidence_dir is None:
+        raise ValueError("production repair merge requires evidence_dir")
+    canonical = ProductionEvidenceStore.open(spec.evidence_dir.resolve(strict=False))
+    worker_root = canonical.root / "model_shards"
+    model_summaries: JsonDict = {}
+    for model_id in (*V3_REQUIRED_MODEL_IDS, *V3_CONDITIONAL_MODEL_IDS):
+        outcome = outcomes.get(model_id)
+        if outcome is None:
+            model_summaries[model_id] = {
+                "status": "QUEUED",
+                "reason": "conditional_not_blocking",
+            }
+            continue
+        shard = ProductionEvidenceStore.open(worker_root / model_slug(model_id))
+        _validate_worker_protocol(
+            shard.protocol_path,
+            canonical_protocol=spec.protocol_dict(),
+            model_id=model_id,
+        )
+        for record in shard.read_records():
+            coordinate = record.get("record_coordinate")
+            if not isinstance(coordinate, list):
+                raise ValueError("production repair record coordinate is invalid")
+            canonical.append_unique_record(cast(list[str], coordinate), record)
+        status = shard.read_status()
+        model_summaries[model_id] = {
+            "lifecycle_status": outcome.lifecycle_status,
+            "scientific_status": outcome.scientific_status,
+            "reason": outcome.reason,
+            "phase": status["phase"],
+            "summary": status["summary"],
+        }
+    required = [outcomes.get(model_id) for model_id in V3_REQUIRED_MODEL_IDS]
+    if any(outcome is None or not _terminal_or_exhausted(outcome) for outcome in required):
+        raise ValueError("production repair merge requires terminal required workers")
+    scientific: Literal["INVALID", "INCONCLUSIVE"] = (
+        "INVALID"
+        if any(
+            cast(ProductionWorkerOutcome, outcome).scientific_status == "INVALID"
+            for outcome in required
+        )
+        else "INCONCLUSIVE"
+    )
+    conditional = outcomes.get(V3_CONDITIONAL_MODEL_IDS[0])
+    conditional_status = "QUEUED" if conditional is None else conditional.lifecycle_status
+    reason = (
+        "required_repair_invalid"
+        if scientific == "INVALID"
+        else "required_first_stage_repair_complete"
+    )
+    canonical.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status=scientific,
+        reason=reason,
+        phase=("REPAIR_ALL_COMPLETE" if conditional is not None else "REPAIR_REQUIRED_COMPLETE"),
+        progress={"merged_records": len(canonical.read_records())},
+        summary={"models": model_summaries, "conditional_status": conditional_status},
     )
     return {
         "lifecycle_status": "COMPLETE",
@@ -1173,6 +1523,112 @@ class _DefaultProductionSupervisorRuntime:
             )
         return None
 
+    def inspect_analysis_worker(self, model_id: str) -> ProductionWorkerOutcome | None:
+        shard_path = self.worker_root / model_slug(model_id)
+        if not shard_path.exists():
+            return None
+        attempts = _read_attempts(shard_path, stage="ANALYSIS")
+        try:
+            status = ProductionEvidenceStore.open(shard_path).read_status()
+        except (OSError, TypeError, ValueError):
+            return ProductionWorkerOutcome.failed(
+                model_id,
+                failure_kind="evidence",
+                scientific_status="INVALID",
+                reason="worker_evidence_invalid",
+                attempts_consumed=max(1, attempts),
+            )
+        phase = str(status["phase"])
+        lifecycle = str(status["lifecycle_status"])
+        if phase == "TRAINING_COMPLETE":
+            return None
+        if phase == "ANALYSIS_COMPLETE" and lifecycle == "COMPLETE":
+            return ProductionWorkerOutcome.complete(
+                model_id,
+                scientific_status=cast(
+                    Literal["INVALID", "INCONCLUSIVE"],
+                    status["scientific_status"],
+                ),
+                reason=str(status["reason"]),
+                attempts_consumed=max(1, attempts),
+            )
+        if phase != "ANALYSIS":
+            return None
+        if lifecycle == "PREEMPTED":
+            return ProductionWorkerOutcome.preempted(model_id, str(status["reason"]))
+        if lifecycle == "FAILED":
+            summary = status.get("summary")
+            raw_kind = summary.get("failure_kind") if isinstance(summary, Mapping) else None
+            kind: ProductionFailureKind = (
+                cast(ProductionFailureKind, raw_kind)
+                if raw_kind in {"resource", "environment", "evidence"}
+                else "environment"
+            )
+            return ProductionWorkerOutcome.failed(
+                model_id,
+                failure_kind=kind,
+                scientific_status=cast(
+                    Literal["INVALID", "INCONCLUSIVE"],
+                    status["scientific_status"],
+                ),
+                reason=str(status["reason"]),
+                attempts_consumed=max(1, attempts),
+            )
+        return None
+
+    def inspect_repair_worker(self, model_id: str) -> ProductionWorkerOutcome | None:
+        shard_path = self.worker_root / model_slug(model_id)
+        if not shard_path.exists():
+            return None
+        attempts = _read_attempts(shard_path, stage="REPAIR")
+        try:
+            status = ProductionEvidenceStore.open(shard_path).read_status()
+        except (OSError, TypeError, ValueError):
+            return ProductionWorkerOutcome.failed(
+                model_id,
+                failure_kind="evidence",
+                scientific_status="INVALID",
+                reason="worker_evidence_invalid",
+                attempts_consumed=max(1, attempts),
+            )
+        phase = str(status["phase"])
+        lifecycle = str(status["lifecycle_status"])
+        if phase == "ANALYSIS_COMPLETE":
+            return None
+        if phase == "REPAIR_COMPLETE" and lifecycle == "COMPLETE":
+            return ProductionWorkerOutcome.complete(
+                model_id,
+                scientific_status=cast(
+                    Literal["INVALID", "INCONCLUSIVE"],
+                    status["scientific_status"],
+                ),
+                reason=str(status["reason"]),
+                attempts_consumed=max(1, attempts),
+            )
+        if phase != "REPAIR":
+            return None
+        if lifecycle == "PREEMPTED":
+            return ProductionWorkerOutcome.preempted(model_id, str(status["reason"]))
+        if lifecycle == "FAILED":
+            summary = status.get("summary")
+            raw_kind = summary.get("failure_kind") if isinstance(summary, Mapping) else None
+            kind: ProductionFailureKind = (
+                cast(ProductionFailureKind, raw_kind)
+                if raw_kind in {"resource", "environment", "evidence"}
+                else "environment"
+            )
+            return ProductionWorkerOutcome.failed(
+                model_id,
+                failure_kind=kind,
+                scientific_status=cast(
+                    Literal["INVALID", "INCONCLUSIVE"],
+                    status["scientific_status"],
+                ),
+                reason=str(status["reason"]),
+                attempts_consumed=max(1, attempts),
+            )
+        return None
+
     def run_worker(self, launch: ProductionWorkerLaunch) -> ProductionWorkerOutcome:
         try:
             isolated = replace(
@@ -1190,11 +1646,12 @@ class _DefaultProductionSupervisorRuntime:
         return launch_production_worker_process(
             isolated,
             run=self.run_process,
-            inspect=(
-                self.inspect_training_worker
-                if launch.stage == "TRAINING"
-                else self.inspect_worker
-            ),
+            inspect={
+                "P0": self.inspect_worker,
+                "TRAINING": self.inspect_training_worker,
+                "ANALYSIS": self.inspect_analysis_worker,
+                "REPAIR": self.inspect_repair_worker,
+            }[launch.stage],
             base_environment=self.base_environment,
         )
 
@@ -1210,12 +1667,22 @@ class _DefaultProductionSupervisorRuntime:
     ) -> Mapping[str, object]:
         return merge_production_training_worker_shards(self.spec, outcomes)
 
+    def merge_analysis_worker_evidence(
+        self,
+        outcomes: dict[str, ProductionWorkerOutcome | None],
+    ) -> Mapping[str, object]:
+        return merge_production_analysis_worker_shards(self.spec, outcomes)
+
+    def merge_repair_worker_evidence(
+        self,
+        outcomes: dict[str, ProductionWorkerOutcome | None],
+    ) -> Mapping[str, object]:
+        return merge_production_repair_worker_shards(self.spec, outcomes)
+
     def _model_python_executable(self, model_id: str) -> Path:
         name = _MODEL_ENVIRONMENT_NAMES[model_id]
         configured = os.environ.get("PCL_PRODUCTION_ENV_ROOT")
-        environment_root = (
-            Path(configured) if configured else self.production_root / "envs"
-        )
+        environment_root = Path(configured) if configured else self.production_root / "envs"
         executable = (environment_root / name / "bin" / "python").resolve(strict=False)
         if not executable.is_file():
             raise FileNotFoundError("declared production model environment is unavailable")
@@ -1280,8 +1747,7 @@ def _instantaneous_candidates(
             continue
         if (
             reading.free_memory_mib >= policy.minimum_free_memory_mib
-            and reading.free_memory_mib - policy.reserve_memory_mib
-            >= policy.process_memory_cap_mib
+            and reading.free_memory_mib - policy.reserve_memory_mib >= policy.process_memory_cap_mib
             and max(reading.gpu_util_percent, reading.memory_util_percent)
             <= policy.maximum_peak_utilization_percent
             and reading.mps_mode.strip().casefold() in known
@@ -1314,7 +1780,11 @@ def _validate_worker_protocol(
         raise ValueError("production worker protocol does not match the canonical protocol")
 
 
-def _read_attempts(shard: Path, *, stage: Literal["P0", "TRAINING"]) -> int:
+def _read_attempts(
+    shard: Path,
+    *,
+    stage: Literal["P0", "TRAINING", "ANALYSIS", "REPAIR"],
+) -> int:
     path = shard / f"attempt.{stage.casefold()}.json"
     if stage == "P0" and not path.exists():
         path = shard / "attempt.json"
@@ -1330,7 +1800,7 @@ def _write_attempts(
     shard: Path,
     attempts: int,
     *,
-    stage: Literal["P0", "TRAINING"],
+    stage: Literal["P0", "TRAINING", "ANALYSIS", "REPAIR"],
 ) -> None:
     if attempts not in {1, 2}:
         raise ValueError("production worker attempts must be one or two")

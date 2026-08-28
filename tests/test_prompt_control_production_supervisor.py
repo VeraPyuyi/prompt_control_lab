@@ -85,9 +85,7 @@ def test_required_workers_overlap_and_conditional_lane_never_blocks_merge(
     merges: list[dict[str, ProductionWorkerOutcome | None]] = []
     acquisitions = 0
 
-    def acquire(
-        requested: int, preferred: tuple[int, ...]
-    ) -> tuple[_Lease, ...]:
+    def acquire(requested: int, preferred: tuple[int, ...]) -> tuple[_Lease, ...]:
         nonlocal acquisitions
         acquisitions += 1
         assert not preferred
@@ -154,9 +152,7 @@ def test_resource_failure_retries_once_but_invalid_p0_never_retries(
     launches: dict[str, list[int]] = {GRANITE: [], MINISTRAL: [], QWEN: []}
     acquire_calls = 0
 
-    def acquire(
-        requested: int, preferred: tuple[int, ...]
-    ) -> tuple[_Lease, ...]:
+    def acquire(requested: int, preferred: tuple[int, ...]) -> tuple[_Lease, ...]:
         nonlocal acquire_calls
         acquire_calls += 1
         if preferred:
@@ -222,9 +218,7 @@ def test_preempted_required_worker_is_bound_to_original_gpu_and_defers_merge(
     merges: list[bool] = []
     acquisition = 0
 
-    def acquire(
-        requested: int, preferred: tuple[int, ...]
-    ) -> tuple[_Lease, ...]:
+    def acquire(requested: int, preferred: tuple[int, ...]) -> tuple[_Lease, ...]:
         nonlocal acquisition
         acquisition += 1
         if acquisition == 1:
@@ -465,6 +459,222 @@ def test_runner_advances_internal_worker_from_p0_to_training(
         spec_path,
         tmp_path / "out",
         production_training_dependencies=dependency,
+    )
+
+    assert calls == [(GRANITE, shard, dependency)]
+    assert result["lifecycle_status"] == "COMPLETE"
+    assert result["outputs"] == []
+
+
+def test_analysis_supervisor_launches_training_complete_required_workers(
+    tmp_path: Path,
+) -> None:
+    from promptcontrollab.prompt_control_production_executor import ProductionEvidenceStore
+    from promptcontrollab.prompt_control_production_supervisor import (
+        ProductionAnalysisSupervisorDependencies,
+        ProductionWorkerOutcome,
+        run_production_analysis_supervisor,
+    )
+
+    spec = _spec(tmp_path)
+    store = ProductionEvidenceStore(spec.evidence_dir)
+    store.initialize(spec.protocol_dict())
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="required_training_complete_analysis_not_started",
+        phase="TRAINING_REQUIRED_COMPLETE",
+    )
+    launches: list[tuple[str, str]] = []
+
+    result = run_production_analysis_supervisor(
+        spec,
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        dependencies=ProductionAnalysisSupervisorDependencies(
+            acquire_leases=lambda requested, preferred: tuple(
+                _Lease(index + 1) for index in range(requested)
+            ),
+            inspect_worker=lambda model_id: None,
+            run_worker=lambda launch: (
+                launches.append((launch.model_id, launch.stage))
+                or ProductionWorkerOutcome.complete(launch.model_id)
+            ),
+            merge_worker_evidence=lambda outcomes: {
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+                "conditional_status": "QUEUED",
+                "reason": "required_analysis_complete_repair_not_started",
+            },
+        ),
+    )
+
+    assert result.required_terminal is True
+    assert launches == [(GRANITE, "ANALYSIS"), (MINISTRAL, "ANALYSIS")]
+
+
+def test_runner_advances_internal_worker_from_training_to_analysis(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_production_analysis_executor import (
+        ProductionAnalysisWorkerResult,
+    )
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "prompt_control_iclr27_minimal_production.yaml"
+    )
+    spec_path = tmp_path / "experiment.yaml"
+    spec_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    spec = runner.load_prompt_control_spec(spec_path)
+    assert spec.evidence_dir is not None
+    evidence = spec.evidence_dir.resolve(strict=False)
+    shard = evidence / "model_shards" / "granite"
+    for name, value in {
+        "CUDA_VISIBLE_DEVICES": "1",
+        "PCL_PRODUCTION_ASSET_DIR": str(evidence.parent / "assets"),
+        "PCL_PRODUCTION_DEFER_OUTPUTS": "1",
+        "PCL_PRODUCTION_EVIDENCE_DIR": str(shard),
+        "PCL_PRODUCTION_GPU_INDEX": "1",
+        "PCL_PRODUCTION_WORKER_MODEL_ID": GRANITE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(runner, "_production_store_phase", lambda path: "TRAINING_COMPLETE")
+    calls: list[tuple[str, Path, object]] = []
+
+    def execute(
+        spec: object,
+        *,
+        model_id: str,
+        evidence_dir: Path,
+        dependencies: object,
+    ) -> ProductionAnalysisWorkerResult:
+        del spec
+        calls.append((model_id, evidence_dir, dependencies))
+        return ProductionAnalysisWorkerResult(
+            model_id=model_id,
+            lifecycle_status="COMPLETE",
+            scientific_status="INCONCLUSIVE",
+            reason="analysis_complete_repair_not_started",
+            cells=(),
+        )
+
+    monkeypatch.setattr(runner, "execute_production_analysis_worker", execute)
+    dependency = object()
+    result = runner.run_prompt_control_diagnosis(
+        spec_path,
+        tmp_path / "out",
+        production_analysis_dependencies=dependency,
+    )
+
+    assert calls == [(GRANITE, shard, dependency)]
+    assert result["lifecycle_status"] == "COMPLETE"
+    assert result["outputs"] == []
+
+
+def test_repair_supervisor_launches_analysis_complete_required_workers(tmp_path: Path) -> None:
+    from promptcontrollab.prompt_control_production_executor import ProductionEvidenceStore
+    from promptcontrollab.prompt_control_production_supervisor import (
+        ProductionRepairSupervisorDependencies,
+        ProductionWorkerOutcome,
+        run_production_repair_supervisor,
+    )
+
+    spec = _spec(tmp_path)
+    store = ProductionEvidenceStore(spec.evidence_dir)
+    store.initialize(spec.protocol_dict())
+    store.update_status(
+        lifecycle_status="COMPLETE",
+        scientific_status="INCONCLUSIVE",
+        reason="required_analysis_complete_repair_not_started",
+        phase="ANALYSIS_REQUIRED_COMPLETE",
+    )
+    launches: list[tuple[str, str]] = []
+
+    result = run_production_repair_supervisor(
+        spec,
+        spec_path=(tmp_path / "experiment.yaml").resolve(),
+        out_dir=(tmp_path / "out").resolve(),
+        dependencies=ProductionRepairSupervisorDependencies(
+            acquire_leases=lambda requested, preferred: tuple(
+                _Lease(index + 1) for index in range(requested)
+            ),
+            inspect_worker=lambda model_id: None,
+            run_worker=lambda launch: (
+                launches.append((launch.model_id, launch.stage))
+                or ProductionWorkerOutcome.complete(launch.model_id)
+            ),
+            merge_worker_evidence=lambda outcomes: {
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+                "conditional_status": "QUEUED",
+                "reason": "required_first_stage_repair_complete",
+            },
+        ),
+    )
+
+    assert result.required_terminal is True
+    assert launches == [(GRANITE, "REPAIR"), (MINISTRAL, "REPAIR")]
+
+
+def test_runner_advances_internal_worker_from_analysis_to_repair(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from promptcontrollab import prompt_control_runner as runner
+    from promptcontrollab.prompt_control_production_repair_executor import (
+        ProductionRepairWorkerResult,
+    )
+
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "prompt_control_iclr27_minimal_production.yaml"
+    )
+    spec_path = tmp_path / "experiment.yaml"
+    spec_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    spec = runner.load_prompt_control_spec(spec_path)
+    assert spec.evidence_dir is not None
+    evidence = spec.evidence_dir.resolve(strict=False)
+    shard = evidence / "model_shards" / "granite"
+    for name, value in {
+        "CUDA_VISIBLE_DEVICES": "1",
+        "PCL_PRODUCTION_ASSET_DIR": str(evidence.parent / "assets"),
+        "PCL_PRODUCTION_DEFER_OUTPUTS": "1",
+        "PCL_PRODUCTION_EVIDENCE_DIR": str(shard),
+        "PCL_PRODUCTION_GPU_INDEX": "1",
+        "PCL_PRODUCTION_WORKER_MODEL_ID": GRANITE,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(runner, "_production_store_phase", lambda path: "ANALYSIS_COMPLETE")
+    calls: list[tuple[str, Path, object]] = []
+
+    def execute(
+        spec: object,
+        *,
+        model_id: str,
+        evidence_dir: Path,
+        dependencies: object,
+    ) -> ProductionRepairWorkerResult:
+        del spec
+        calls.append((model_id, evidence_dir, dependencies))
+        return ProductionRepairWorkerResult(
+            model_id=model_id,
+            lifecycle_status="COMPLETE",
+            scientific_status="INCONCLUSIVE",
+            reason="first_stage_repair_complete_confirmation_not_decided",
+            cells=(),
+        )
+
+    monkeypatch.setattr(runner, "execute_production_repair_worker", execute)
+    dependency = object()
+    result = runner.run_prompt_control_diagnosis(
+        spec_path,
+        tmp_path / "out",
+        production_repair_dependencies=dependency,
     )
 
     assert calls == [(GRANITE, shard, dependency)]

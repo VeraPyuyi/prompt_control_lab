@@ -36,17 +36,32 @@ from promptcontrollab.prompt_control_pilot_executor import (
     resolve_pilot_worker_context,
     summarize_internal_evidence,
 )
+from promptcontrollab.prompt_control_production_analysis_executor import (
+    ProductionAnalysisDependencies,
+    build_default_production_analysis_dependencies,
+    execute_production_analysis_worker,
+)
 from promptcontrollab.prompt_control_production_executor import (
     ProductionEvidenceStore,
     ProductionP0Dependencies,
     build_default_production_p0_dependencies,
     execute_production_p0_worker,
 )
+from promptcontrollab.prompt_control_production_repair_executor import (
+    ProductionRepairDependencies,
+    build_default_production_repair_dependencies,
+    execute_production_repair_worker,
+)
 from promptcontrollab.prompt_control_production_supervisor import (
+    ProductionAnalysisSupervisorDependencies,
+    ProductionRepairSupervisorDependencies,
     ProductionSupervisorDependencies,
+    ProductionSupervisorResult,
     ProductionTrainingSupervisorDependencies,
     resolve_production_worker_context,
+    run_production_analysis_supervisor,
     run_production_p0_supervisor,
+    run_production_repair_supervisor,
     run_production_training_supervisor,
 )
 from promptcontrollab.prompt_control_production_training import (
@@ -562,11 +577,17 @@ def run_prompt_control_diagnosis(
     pilot_dependencies: PilotExecutionDependencies | object | None = None,
     shared_supervisor_dependencies: SharedSupervisorDependencies | object | None = None,
     production_p0_dependencies: ProductionP0Dependencies | object | None = None,
-    production_supervisor_dependencies: ProductionSupervisorDependencies
-    | object
-    | None = None,
+    production_supervisor_dependencies: ProductionSupervisorDependencies | object | None = None,
     production_training_dependencies: ProductionTrainingDependencies | object | None = None,
     production_training_supervisor_dependencies: ProductionTrainingSupervisorDependencies
+    | object
+    | None = None,
+    production_analysis_dependencies: ProductionAnalysisDependencies | object | None = None,
+    production_analysis_supervisor_dependencies: ProductionAnalysisSupervisorDependencies
+    | object
+    | None = None,
+    production_repair_dependencies: ProductionRepairDependencies | object | None = None,
+    production_repair_supervisor_dependencies: ProductionRepairSupervisorDependencies
     | object
     | None = None,
 ) -> JsonDict:
@@ -577,7 +598,53 @@ def run_prompt_control_diagnosis(
         worker_context = resolve_production_worker_context(spec)
         if worker_context is not None:
             worker_phase = _production_store_phase(worker_context.evidence_dir)
-            if worker_phase in {"P0_COMPLETE", "TRAINING", "TRAINING_COMPLETE"}:
+            if worker_phase in {"ANALYSIS_COMPLETE", "REPAIR", "REPAIR_COMPLETE"}:
+                repair_dependencies = (
+                    build_default_production_repair_dependencies(spec)
+                    if production_repair_dependencies is None
+                    else cast(
+                        ProductionRepairDependencies,
+                        production_repair_dependencies,
+                    )
+                )
+                repair_result = execute_production_repair_worker(
+                    spec,
+                    model_id=worker_context.model_id,
+                    evidence_dir=worker_context.evidence_dir,
+                    dependencies=repair_dependencies,
+                )
+                return {
+                    "status": repair_result.lifecycle_status,
+                    "lifecycle_status": repair_result.lifecycle_status,
+                    "scientific_status": repair_result.scientific_status,
+                    "scientific_validation": False,
+                    "reason": repair_result.reason,
+                    "outputs": [],
+                }
+            if worker_phase in {"TRAINING_COMPLETE", "ANALYSIS"}:
+                analysis_dependencies = (
+                    build_default_production_analysis_dependencies(spec)
+                    if production_analysis_dependencies is None
+                    else cast(
+                        ProductionAnalysisDependencies,
+                        production_analysis_dependencies,
+                    )
+                )
+                analysis_result = execute_production_analysis_worker(
+                    spec,
+                    model_id=worker_context.model_id,
+                    evidence_dir=worker_context.evidence_dir,
+                    dependencies=analysis_dependencies,
+                )
+                return {
+                    "status": analysis_result.lifecycle_status,
+                    "lifecycle_status": analysis_result.lifecycle_status,
+                    "scientific_status": analysis_result.scientific_status,
+                    "scientific_validation": False,
+                    "reason": analysis_result.reason,
+                    "outputs": [],
+                }
+            if worker_phase in {"P0_COMPLETE", "TRAINING"}:
                 training_dependencies = (
                     build_default_production_training_dependencies(spec)
                     if production_training_dependencies is None
@@ -622,19 +689,65 @@ def run_prompt_control_diagnosis(
         canonical_phase = _production_store_phase(spec.evidence_dir)
         if canonical_phase == "INVALID_EVIDENCE":
             return _publish_production_p0_outputs(spec, out_dir)
-        if canonical_phase in {
-            "P0_REQUIRED_COMPLETE",
-            "P0_ALL_COMPLETE",
-            "TRAINING_REQUIRED_COMPLETE",
-            "TRAINING_ALL_COMPLETE",
-        }:
+        if canonical_phase in {"REPAIR_REQUIRED_COMPLETE", "REPAIR_ALL_COMPLETE"}:
             canonical_status = ProductionEvidenceStore.open(
                 cast(Path, spec.evidence_dir)
             ).read_status()
-            if canonical_status["scientific_status"] == "INVALID" or canonical_phase in {
-                "TRAINING_REQUIRED_COMPLETE",
-                "TRAINING_ALL_COMPLETE",
-            }:
+            if canonical_status["scientific_status"] == "INVALID":
+                return _publish_production_p0_outputs(spec, out_dir)
+            return {
+                "status": "COMPLETE",
+                "lifecycle_status": "COMPLETE",
+                "scientific_status": "INCONCLUSIVE",
+                "scientific_validation": False,
+                "reason": "first_stage_repair_complete_confirmation_not_decided",
+                "outputs": [],
+            }
+        if canonical_phase in {"ANALYSIS_REQUIRED_COMPLETE", "ANALYSIS_ALL_COMPLETE"}:
+            canonical_status = ProductionEvidenceStore.open(
+                cast(Path, spec.evidence_dir)
+            ).read_status()
+            if canonical_status["scientific_status"] == "INVALID":
+                return _publish_production_p0_outputs(spec, out_dir)
+            repair_supervisor = run_production_repair_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if production_repair_supervisor_dependencies is None
+                    else cast(
+                        ProductionRepairSupervisorDependencies,
+                        production_repair_supervisor_dependencies,
+                    )
+                ),
+            )
+            return _production_supervisor_payload(repair_supervisor)
+        if canonical_phase in {"TRAINING_REQUIRED_COMPLETE", "TRAINING_ALL_COMPLETE"}:
+            canonical_status = ProductionEvidenceStore.open(
+                cast(Path, spec.evidence_dir)
+            ).read_status()
+            if canonical_status["scientific_status"] == "INVALID":
+                return _publish_production_p0_outputs(spec, out_dir)
+            analysis_supervisor = run_production_analysis_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if production_analysis_supervisor_dependencies is None
+                    else cast(
+                        ProductionAnalysisSupervisorDependencies,
+                        production_analysis_supervisor_dependencies,
+                    )
+                ),
+            )
+            return _production_supervisor_payload(analysis_supervisor)
+        if canonical_phase in {"P0_REQUIRED_COMPLETE", "P0_ALL_COMPLETE"}:
+            canonical_status = ProductionEvidenceStore.open(
+                cast(Path, spec.evidence_dir)
+            ).read_status()
+            if canonical_status["scientific_status"] == "INVALID":
                 return _publish_production_p0_outputs(spec, out_dir)
             training_supervisor = run_production_training_supervisor(
                 spec,
@@ -650,15 +763,21 @@ def run_prompt_control_diagnosis(
                 ),
             )
             if not training_supervisor.required_terminal:
-                return {
-                    "status": training_supervisor.lifecycle_status,
-                    "lifecycle_status": training_supervisor.lifecycle_status,
-                    "scientific_status": training_supervisor.scientific_status,
-                    "scientific_validation": False,
-                    "reason": training_supervisor.reason,
-                    "outputs": [],
-                }
-            return _publish_production_p0_outputs(spec, out_dir)
+                return _production_supervisor_payload(training_supervisor)
+            analysis_supervisor = run_production_analysis_supervisor(
+                spec,
+                spec_path=spec_path,
+                out_dir=out_dir,
+                dependencies=(
+                    None
+                    if production_analysis_supervisor_dependencies is None
+                    else cast(
+                        ProductionAnalysisSupervisorDependencies,
+                        production_analysis_supervisor_dependencies,
+                    )
+                ),
+            )
+            return _production_supervisor_payload(analysis_supervisor)
         supervisor = run_production_p0_supervisor(
             spec,
             spec_path=spec_path,
@@ -673,14 +792,7 @@ def run_prompt_control_diagnosis(
             ),
         )
         if not supervisor.required_terminal:
-            return {
-                "status": supervisor.lifecycle_status,
-                "lifecycle_status": supervisor.lifecycle_status,
-                "scientific_status": supervisor.scientific_status,
-                "scientific_validation": False,
-                "reason": supervisor.reason,
-                "outputs": [],
-            }
+            return _production_supervisor_payload(supervisor)
         if supervisor.scientific_status == "INVALID":
             return _publish_production_p0_outputs(spec, out_dir)
         training_supervisor = run_production_training_supervisor(
@@ -697,15 +809,21 @@ def run_prompt_control_diagnosis(
             ),
         )
         if not training_supervisor.required_terminal:
-            return {
-                "status": training_supervisor.lifecycle_status,
-                "lifecycle_status": training_supervisor.lifecycle_status,
-                "scientific_status": training_supervisor.scientific_status,
-                "scientific_validation": False,
-                "reason": training_supervisor.reason,
-                "outputs": [],
-            }
-        return _publish_production_p0_outputs(spec, out_dir)
+            return _production_supervisor_payload(training_supervisor)
+        analysis_supervisor = run_production_analysis_supervisor(
+            spec,
+            spec_path=spec_path,
+            out_dir=out_dir,
+            dependencies=(
+                None
+                if production_analysis_supervisor_dependencies is None
+                else cast(
+                    ProductionAnalysisSupervisorDependencies,
+                    production_analysis_supervisor_dependencies,
+                )
+            ),
+        )
+        return _production_supervisor_payload(analysis_supervisor)
     if spec.execution_mode in {"pilot_smoke", "pilot_training"}:
         worker_context = resolve_pilot_worker_context(spec)
         if worker_context is None and _uses_shared_capacity(spec):
@@ -783,6 +901,17 @@ def run_prompt_control_diagnosis(
         "scientific_validation": bool(claim["scientific_validation"]),
         "reason": str(claim["reason"]),
         "outputs": [path.name for path in written],
+    }
+
+
+def _production_supervisor_payload(result: ProductionSupervisorResult) -> JsonDict:
+    return {
+        "status": result.lifecycle_status,
+        "lifecycle_status": result.lifecycle_status,
+        "scientific_status": result.scientific_status,
+        "scientific_validation": False,
+        "reason": result.reason,
+        "outputs": [],
     }
 
 

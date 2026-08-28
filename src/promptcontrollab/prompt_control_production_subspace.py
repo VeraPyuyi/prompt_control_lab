@@ -12,7 +12,7 @@ import statistics
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -28,6 +28,264 @@ PRODUCTION_RANK_GRID = (1, 2, 4, 8, 16, 32)
 PRODUCTION_CROSSFIT_FOLDS = 5
 
 _SUBSPACE_AUTHORITY = object()
+
+
+@dataclass(frozen=True, slots=True)
+class ProductionSubspaceMomentSnapshot:
+    """Serializable sufficient statistics at a completed calibration-draw boundary."""
+
+    hidden_dimension: int
+    completed_draws: int
+    observation_count: int
+    item_ids: tuple[str, ...]
+    expected_positions: tuple[int, ...]
+    full_sum: NDArray[np.float64]
+    fold_sums: NDArray[np.float64]
+    fold_counts: NDArray[np.int64]
+
+    def __post_init__(self) -> None:
+        dimension = int(self.hidden_dimension)
+        if dimension < PRODUCTION_RANK_GRID[-1]:
+            raise ValueError("snapshot hidden dimension is below the frozen rank grid")
+        if not 0 <= int(self.completed_draws) <= CALIBRATION_RANDOM_DRAWS:
+            raise ValueError("snapshot completed draws are outside the frozen panel")
+        if len(self.item_ids) != CALIBRATION_CORE_ITEMS or len(set(self.item_ids)) != len(
+            self.item_ids
+        ):
+            raise ValueError("snapshot item ids must cover the calibration core exactly")
+        if len(self.expected_positions) != CALIBRATION_CORE_ITEMS or any(
+            count < 1 for count in self.expected_positions
+        ):
+            raise ValueError("snapshot position counts must be positive and complete")
+        if isinstance(self.observation_count, bool) or self.observation_count < 0:
+            raise ValueError("snapshot observation count is invalid")
+        full = _immutable_float64_matrix(
+            self.full_sum,
+            shape=(dimension, dimension),
+            name="snapshot full sum",
+        )
+        folds = _immutable_float64_matrix(
+            self.fold_sums,
+            shape=(PRODUCTION_CROSSFIT_FOLDS, dimension, dimension),
+            name="snapshot fold sums",
+        )
+        counts = np.asarray(self.fold_counts)
+        if counts.dtype != np.int64 or counts.shape != (PRODUCTION_CROSSFIT_FOLDS,):
+            raise ValueError("snapshot fold counts must be a five-element int64 array")
+        if np.any(counts < 0) or int(counts.sum()) != int(self.observation_count):
+            raise ValueError("snapshot fold counts do not match the observation count")
+        immutable_counts = np.frombuffer(
+            np.ascontiguousarray(counts, dtype=np.int64).tobytes(order="C"),
+            dtype=np.int64,
+        )
+        object.__setattr__(self, "full_sum", full)
+        object.__setattr__(self, "fold_sums", folds)
+        object.__setattr__(self, "fold_counts", immutable_counts)
+
+
+class ProductionSubspaceMomentAccumulator:
+    """Draw-transactional O(H^2) accumulator for resumable production calibration."""
+
+    plan: ProductionAnalysisPlan
+    hidden_dimension: int
+    core_handles: tuple[Any, ...]
+    completed_draws: int
+    full_sum: NDArray[np.float64]
+    fold_sums: NDArray[np.float64]
+    fold_counts: NDArray[np.int64]
+    expected_positions: list[int | None]
+    _failed: bool
+
+    def __init__(
+        self,
+        plan: ProductionAnalysisPlan,
+        *,
+        hidden_dimension: int,
+        completed_draws: int = 0,
+        full_sum: Any | None = None,
+        fold_sums: Any | None = None,
+        fold_counts: Any | None = None,
+        expected_positions: tuple[int, ...] | None = None,
+    ) -> None:
+        if not isinstance(plan, ProductionAnalysisPlan):
+            raise TypeError("production subspace accumulator requires a verified plan")
+        if (
+            isinstance(hidden_dimension, bool)
+            or not isinstance(hidden_dimension, Integral)
+            or int(hidden_dimension) < PRODUCTION_RANK_GRID[-1]
+        ):
+            raise ValueError("hidden_dimension is smaller than the frozen maximum rank 32")
+        self.plan = plan
+        self.hidden_dimension = int(hidden_dimension)
+        self.core_handles = tuple(
+            handle for handle in plan.handles if handle.role == "calibration_core"
+        )
+        if len(self.core_handles) != CALIBRATION_CORE_ITEMS:
+            raise ValueError("production plan must contain exactly 168 calibration-core items")
+        self.completed_draws = int(completed_draws)
+        self.full_sum = (
+            np.zeros((self.hidden_dimension, self.hidden_dimension), dtype=np.float64)
+            if full_sum is None
+            else np.ascontiguousarray(full_sum, dtype=np.float64).copy()
+        )
+        self.fold_sums = (
+            np.zeros(
+                (
+                    PRODUCTION_CROSSFIT_FOLDS,
+                    self.hidden_dimension,
+                    self.hidden_dimension,
+                ),
+                dtype=np.float64,
+            )
+            if fold_sums is None
+            else np.ascontiguousarray(fold_sums, dtype=np.float64).copy()
+        )
+        self.fold_counts = (
+            np.zeros(PRODUCTION_CROSSFIT_FOLDS, dtype=np.int64)
+            if fold_counts is None
+            else np.ascontiguousarray(fold_counts, dtype=np.int64).copy()
+        )
+        self.expected_positions: list[int | None] = (
+            [None] * CALIBRATION_CORE_ITEMS
+            if expected_positions is None
+            else [int(value) for value in expected_positions]
+        )
+        self._failed = False
+
+    def add_complete_draw(
+        self,
+        draw_id: int,
+        observations: Iterable[CalibrationDeltaObservation],
+    ) -> None:
+        """Add exactly one canonical draw; a partial draw poisons this in-memory object."""
+
+        if self._failed:
+            raise RuntimeError("subspace accumulator cannot continue after a failed draw")
+        if isinstance(draw_id, bool) or not isinstance(draw_id, Integral):
+            raise ValueError("draw_id must be the next canonical draw")
+        if int(draw_id) != self.completed_draws or self.completed_draws >= 32:
+            raise ValueError("draw_id must be the next canonical draw")
+        iterator = iter(observations)
+        self._failed = True
+        try:
+            try:
+                pending: CalibrationDeltaObservation | None = next(iterator)
+            except StopIteration as error:
+                raise ValueError("accumulator requires one complete canonical draw") from error
+            for item_index, expected_handle in enumerate(self.core_handles):
+                position_index = 0
+                fold_index = item_index % PRODUCTION_CROSSFIT_FOLDS
+                while (
+                    pending is not None
+                    and pending.draw_id == draw_id
+                    and pending.handle is expected_handle
+                ):
+                    _validate_observation(self.plan, pending, self.hidden_dimension)
+                    if pending.position_index != position_index:
+                        raise ValueError("accumulator requires one complete canonical draw")
+                    vector = np.asarray(pending.delta, dtype=np.float64)
+                    outer = np.outer(vector, vector)
+                    if not np.isfinite(outer).all():
+                        raise ValueError("calibration second-moment update is non-finite")
+                    self.full_sum += outer
+                    self.fold_sums[fold_index] += outer
+                    self.fold_counts[fold_index] += 1
+                    position_index += 1
+                    try:
+                        pending = next(iterator)
+                    except StopIteration:
+                        pending = None
+                if position_index == 0:
+                    raise ValueError("accumulator requires one complete canonical draw")
+                frozen_count = self.expected_positions[item_index]
+                if frozen_count is None:
+                    self.expected_positions[item_index] = position_index
+                elif frozen_count != position_index:
+                    raise ValueError("accumulator requires one complete canonical draw")
+            if pending is not None:
+                raise ValueError("accumulator requires one complete canonical draw")
+        except BaseException:
+            raise
+        else:
+            self.completed_draws += 1
+            self._failed = False
+
+    def snapshot(self) -> ProductionSubspaceMomentSnapshot:
+        if self._failed or self.completed_draws < 1:
+            raise ValueError("only completed calibration draws can be snapshotted")
+        positions = tuple(self.expected_positions)
+        if any(value is None for value in positions):
+            raise ValueError("snapshot position counts are incomplete")
+        position_counts = cast(tuple[int, ...], positions)
+        return ProductionSubspaceMomentSnapshot(
+            hidden_dimension=self.hidden_dimension,
+            completed_draws=self.completed_draws,
+            observation_count=int(self.fold_counts.sum()),
+            item_ids=tuple(handle.item_id for handle in self.core_handles),
+            expected_positions=position_counts,
+            full_sum=self.full_sum,
+            fold_sums=self.fold_sums,
+            fold_counts=self.fold_counts,
+        )
+
+    def finalize(self) -> CrossFittedProductionSubspace:
+        if self._failed or self.completed_draws != CALIBRATION_RANDOM_DRAWS:
+            raise ValueError("subspace finalization requires all 32 complete draws")
+        positions = tuple(self.expected_positions)
+        if any(value is None for value in positions):
+            raise ValueError("subspace finalization has incomplete position counts")
+        return _build_cross_fitted_subspace(
+            self.plan,
+            dimension=self.hidden_dimension,
+            full_sum=self.full_sum,
+            fold_sums=self.fold_sums,
+            fold_counts=self.fold_counts,
+            count=int(self.fold_counts.sum()),
+        )
+
+
+def create_production_subspace_accumulator(
+    plan: ProductionAnalysisPlan,
+    *,
+    hidden_dimension: int,
+) -> ProductionSubspaceMomentAccumulator:
+    return ProductionSubspaceMomentAccumulator(plan, hidden_dimension=hidden_dimension)
+
+
+def restore_production_subspace_accumulator(
+    plan: ProductionAnalysisPlan,
+    *,
+    hidden_dimension: int,
+    snapshot: ProductionSubspaceMomentSnapshot,
+) -> ProductionSubspaceMomentAccumulator:
+    if not isinstance(snapshot, ProductionSubspaceMomentSnapshot):
+        raise TypeError("subspace restore requires a validated moment snapshot")
+    core_ids = tuple(handle.item_id for handle in plan.handles if handle.role == "calibration_core")
+    if snapshot.hidden_dimension != hidden_dimension or snapshot.item_ids != core_ids:
+        raise ValueError("subspace snapshot does not match the selected plan")
+    expected_counts = np.zeros(PRODUCTION_CROSSFIT_FOLDS, dtype=np.int64)
+    for item_index, positions in enumerate(snapshot.expected_positions):
+        expected_counts[item_index % PRODUCTION_CROSSFIT_FOLDS] += (
+            snapshot.completed_draws * positions
+        )
+    if not np.array_equal(snapshot.fold_counts, expected_counts):
+        raise ValueError("subspace snapshot fold counts are inconsistent")
+    if not np.allclose(
+        snapshot.full_sum,
+        np.sum(snapshot.fold_sums, axis=0),
+        rtol=1e-10,
+        atol=1e-10,
+    ):
+        raise ValueError("subspace snapshot moment sums are inconsistent")
+    return ProductionSubspaceMomentAccumulator(
+        plan,
+        hidden_dimension=hidden_dimension,
+        completed_draws=snapshot.completed_draws,
+        full_sum=snapshot.full_sum,
+        fold_sums=snapshot.fold_sums,
+        fold_counts=snapshot.fold_counts,
+        expected_positions=snapshot.expected_positions,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,9 +433,7 @@ def fit_cross_fitted_production_subspace(
 
     pending = next_observation()
     if pending is None:
-        raise ValueError(
-            "canonical draw/item/position stream must cover 32 draws x 168 items"
-        )
+        raise ValueError("canonical draw/item/position stream must cover 32 draws x 168 items")
 
     for draw_id in range(CALIBRATION_RANDOM_DRAWS):
         for item_index, expected_handle in enumerate(core_handles):
@@ -189,9 +445,7 @@ def fit_cross_fitted_production_subspace(
                 and pending.handle is expected_handle
             ):
                 if pending.position_index != position_index:
-                    raise ValueError(
-                        "observations must follow canonical draw/item/position order"
-                    )
+                    raise ValueError("observations must follow canonical draw/item/position order")
                 vector = np.asarray(pending.delta, dtype=np.float64)
                 outer = np.outer(vector, vector)
                 if not np.isfinite(outer).all():
@@ -210,14 +464,45 @@ def fit_cross_fitted_production_subspace(
             if frozen_count is None:
                 expected_positions[item_index] = position_index
             elif frozen_count != position_index:
-                raise ValueError(
-                    "all draws must preserve every item's fixed scored-position count"
-                )
+                raise ValueError("all draws must preserve every item's fixed scored-position count")
 
     if pending is not None:
         raise ValueError("canonical draw/item/position stream contains extra observations")
     if count != int(fold_counts.sum()):  # pragma: no cover - defensive arithmetic guard
         raise ValueError("cross-fit second-moment accounting is inconsistent")
+
+    return _build_cross_fitted_subspace(
+        plan,
+        dimension=dimension,
+        full_sum=full_sum,
+        fold_sums=fold_sums,
+        fold_counts=fold_counts,
+        count=count,
+    )
+
+
+def _build_cross_fitted_subspace(
+    plan: ProductionAnalysisPlan,
+    *,
+    dimension: int,
+    full_sum: NDArray[np.float64],
+    fold_sums: NDArray[np.float64],
+    fold_counts: NDArray[np.int64],
+    count: int,
+) -> CrossFittedProductionSubspace:
+    if count < 1 or count != int(fold_counts.sum()):
+        raise ValueError("cross-fit second-moment accounting is inconsistent")
+    core_handles = tuple(handle for handle in plan.handles if handle.role == "calibration_core")
+    if len(core_handles) != CALIBRATION_CORE_ITEMS:
+        raise ValueError("production plan must contain exactly 168 calibration-core items")
+    if full_sum.shape != (dimension, dimension) or fold_sums.shape != (
+        PRODUCTION_CROSSFIT_FOLDS,
+        dimension,
+        dimension,
+    ):
+        raise ValueError("cross-fit moment shapes are inconsistent")
+    if not np.isfinite(full_sum).all() or not np.isfinite(fold_sums).all():
+        raise ValueError("cross-fit moment sums are non-finite")
 
     full_moment = full_sum / float(count)
     full_spectrum, full_vectors = _eigendecompose_moment(
@@ -283,8 +568,7 @@ def fit_cross_fitted_production_subspace(
             rank=rank,
             mean_residual=float(statistics.fmean(residuals[rank])),
             standard_error=float(
-                statistics.stdev(residuals[rank])
-                / math.sqrt(PRODUCTION_CROSSFIT_FOLDS)
+                statistics.stdev(residuals[rank]) / math.sqrt(PRODUCTION_CROSSFIT_FOLDS)
             ),
         )
         for rank in PRODUCTION_RANK_GRID
@@ -380,6 +664,16 @@ def _immutable_float64(value: Any) -> NDArray[np.float64]:
     contiguous = np.ascontiguousarray(value, dtype=np.float64)
     if not np.isfinite(contiguous).all():
         raise ValueError("subspace output arrays must contain only finite values")
-    return np.frombuffer(contiguous.tobytes(order="C"), dtype=np.float64).reshape(
-        contiguous.shape
-    )
+    return np.frombuffer(contiguous.tobytes(order="C"), dtype=np.float64).reshape(contiguous.shape)
+
+
+def _immutable_float64_matrix(
+    value: Any,
+    *,
+    shape: tuple[int, ...],
+    name: str,
+) -> NDArray[np.float64]:
+    raw = np.asarray(value)
+    if raw.dtype != np.float64 or raw.shape != shape or not np.isfinite(raw).all():
+        raise ValueError(f"{name} must be a finite float64 array with shape {shape}")
+    return _immutable_float64(raw)

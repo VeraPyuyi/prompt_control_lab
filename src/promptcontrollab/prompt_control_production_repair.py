@@ -262,6 +262,7 @@ def build_production_repair_plan(
     *,
     selection_losses: Mapping[int, float],
     diagnostic_outcomes: Mapping[str | FailureLink, bool | None],
+    repair_streams: Sequence[int] = STAGE_REPAIR_STREAMS,
 ) -> ProductionRepairPlan:
     """Recompute eligibility and allocate repairs from the first real pair."""
 
@@ -298,11 +299,13 @@ def build_production_repair_plan(
         raise ValueError("eligible repair pair must have a positive TOST equivalence margin")
 
     selected_plan = build_repair_plan(diagnostic_outcomes)
-    repair_streams = (
-        STAGE_REPAIR_STREAMS if len(records) == 8 else EXPANDED_REPAIR_STREAMS
-    )
+    normalized_streams = tuple(repair_streams)
+    if normalized_streams not in {STAGE_REPAIR_STREAMS, EXPANDED_REPAIR_STREAMS}:
+        raise ValueError(
+            "repair streams must equal the frozen first-stage or expanded stream sequence"
+        )
     streams = tuple(
-        _build_stream_specification(stream, selected_plan) for stream in repair_streams
+        _build_stream_specification(stream, selected_plan) for stream in normalized_streams
     )
     training_handles = tuple(
         handle

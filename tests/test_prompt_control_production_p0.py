@@ -463,6 +463,41 @@ def test_observation_forward_returns_states_without_building_gradient_graph() ->
     assert result.first_layer_gradient.abs().sum().item() == 0
 
 
+def test_readout_state_replay_matches_forward_scalar_and_gradient() -> None:
+    production, _model, prompt = _production_adapter()
+    batch = _batch(answer_tokens=(51, 52, 53))
+    result = production.forward(
+        batch,
+        prompt,
+        readout=ReadoutSpec.gold_log_likelihood(),
+    )
+
+    value, gradient = production.evaluate_readout_states(
+        result.final_readout_states,
+        target_token_ids=result.target_token_ids,
+        readout=ReadoutSpec.gold_log_likelihood(),
+    )
+
+    assert value == pytest.approx(result.readout_value, rel=1e-6, abs=1e-7)
+    torch.testing.assert_close(gradient, result.readout_state_gradients)
+
+
+def test_identity_projected_state_direction_recovers_readout_prompt_gradient() -> None:
+    production, _model, prompt = _production_adapter()
+    batch = _batch(answer_tokens=(51, 52, 53))
+    readout = ReadoutSpec.gold_log_likelihood()
+
+    baseline = production.forward(batch, prompt, readout=readout)
+    projected = production.forward(
+        batch,
+        prompt,
+        readout=readout,
+        state_projector=torch.eye(7, dtype=torch.float32),
+    )
+
+    torch.testing.assert_close(projected.prompt_gradient, baseline.prompt_gradient)
+
+
 @pytest.mark.parametrize(
     "bad_shape",
     [

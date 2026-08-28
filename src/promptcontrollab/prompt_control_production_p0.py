@@ -18,9 +18,11 @@ from promptcontrollab.prompt_control_hf import (
     GRANITE_MODEL_ID,
     MINISTRAL_MODEL_ID,
     QWEN_MODEL_ID,
+    PromptPlacement,
     ReadoutSpec,
     SupervisedBatch,
     WhiteBoxAdapter,
+    _place_prompt_rows,
 )
 from promptcontrollab.prompt_control_production_data import (
     ProductionItem,
@@ -285,14 +287,17 @@ def _validate_production_bf16_contract(whitebox: WhiteBoxAdapter) -> None:
                 "production model contains a known quantized module: "
                 f"{module_name or '<root>'} ({type(module).__name__})"
             )
-        if bool(getattr(module, "is_quantized", False)) or getattr(
-            module,
-            "quant_state",
-            None,
-        ) is not None:
+        if (
+            bool(getattr(module, "is_quantized", False))
+            or getattr(
+                module,
+                "quant_state",
+                None,
+            )
+            is not None
+        ):
             raise ValueError(
-                "production model contains a quantized module marker: "
-                f"{module_name or '<root>'}"
+                f"production model contains a quantized module marker: {module_name or '<root>'}"
             )
 
     packed_buffer_names = {
@@ -367,9 +372,7 @@ def _validate_projection_inputs(
         raise ValueError("production readout states must have shape [positions, hidden_size]")
     if int(hidden.shape[1]) != int(linear_head.weight.shape[1]):
         raise ValueError("production readout hidden size does not match the output head")
-    if getattr(target_ids, "ndim", None) != 1 or int(target_ids.shape[0]) != int(
-        hidden.shape[0]
-    ):
+    if getattr(target_ids, "ndim", None) != 1 or int(target_ids.shape[0]) != int(hidden.shape[0]):
         raise ValueError("target ids must align one-to-one with scored readout positions")
     if target_ids.dtype != torch.long:
         raise ValueError("target ids must use torch.long")
@@ -619,9 +622,7 @@ def effective_model_dtype_central_displacement(
     negative = negative_state.to(dtype=torch.float32) - baseline_fp32
     central = (positive - negative) / 2.0
     predicted_change = float(
-        (readout_gradient.to(device=central.device, dtype=torch.float32) * central)
-        .sum()
-        .item()
+        (readout_gradient.to(device=central.device, dtype=torch.float32) * central).sum().item()
     )
     return EffectiveCentralDisplacement(
         positive=positive.detach(),
@@ -782,6 +783,8 @@ class ProductionP0Adapter:
         *,
         readout: ReadoutSpec,
         intervention: ExactTensorIntervention | None = None,
+        state_projector: Any | None = None,
+        prompt_placement: PromptPlacement = "prefix",
     ) -> ProductionForwardResult:
         """Run one selective production forward and return both state gradients."""
 
@@ -791,6 +794,8 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=intervention,
             compute_gradients=True,
+            state_projector=state_projector,
+            prompt_placement=prompt_placement,
         )
 
     def observe(
@@ -799,6 +804,7 @@ class ProductionP0Adapter:
         soft_prompt: Any,
         *,
         readout: ReadoutSpec,
+        prompt_placement: PromptPlacement = "prefix",
     ) -> ProductionForwardResult:
         """Measure the production state and readout without retaining gradients."""
 
@@ -808,7 +814,72 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=None,
             compute_gradients=False,
+            state_projector=None,
+            prompt_placement=prompt_placement,
         )
+
+    def evaluate_readout_states(
+        self,
+        states: Any,
+        *,
+        target_token_ids: tuple[int, ...],
+        readout: ReadoutSpec,
+    ) -> tuple[float, Any]:
+        """Replay the frozen FP32 output readout on supplied final states.
+
+        This is the production IG/prediction path: it never reruns or mutates the
+        Transformer and returns the exact gradient with respect to every supplied
+        scored position.
+        """
+
+        torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
+        raw = torch.as_tensor(
+            states,
+            device=self.whitebox.input_embeddings.weight.device,
+        )
+        if raw.dtype is not torch.float32 or raw.ndim != 2:
+            raise ValueError("production replay states must be a two-dimensional FP32 tensor")
+        if not bool(torch.isfinite(raw).all().item()) or int(raw.shape[0]) < 1:
+            raise ValueError("production replay states must be non-empty and finite")
+        if len(target_token_ids) != int(raw.shape[0]) or not target_token_ids:
+            raise ValueError("production replay targets must align with scored positions")
+        targets = torch.tensor(
+            target_token_ids,
+            dtype=torch.long,
+            device=self.whitebox.input_embeddings.weight.device,
+        )
+        variable = raw.detach().clone().requires_grad_(True)
+        mean_gold_ll, _token_values = chunked_fp32_gold_log_likelihood(
+            variable,
+            self.whitebox.lm_head,
+            targets,
+            chunk_size=self.projection_chunk_size,
+            logits_scaling=self.whitebox._logits_scaling,
+        )
+        if readout.kind == "gold_log_likelihood":
+            scalar = mean_gold_ll
+        elif readout.kind == "choice_log_odds":
+            if len(target_token_ids) != 1 or target_token_ids[0] != readout.gold_token_id:
+                raise ValueError("choice replay target does not match the declared gold token")
+            scalar = _choice_log_odds_fp32(
+                variable,
+                self.whitebox.lm_head,
+                readout,
+                logits_scaling=self.whitebox._logits_scaling,
+            )
+        else:
+            raise ValueError(f"unsupported production readout kind {readout.kind!r}")
+        (gradient,) = torch.autograd.grad(
+            scalar,
+            variable,
+            retain_graph=False,
+            create_graph=False,
+        )
+        if not bool(torch.isfinite(scalar).item()) or not bool(
+            torch.isfinite(gradient).all().item()
+        ):
+            raise ValueError("production replay readout or gradient is non-finite")
+        return float(scalar.detach().cpu().item()), gradient.detach()
 
     def _forward_impl(
         self,
@@ -818,6 +889,8 @@ class ProductionP0Adapter:
         readout: ReadoutSpec,
         intervention: ExactTensorIntervention | None,
         compute_gradients: bool,
+        state_projector: Any | None,
+        prompt_placement: PromptPlacement,
     ) -> ProductionForwardResult:
         torch = require_module("torch", feature="production prompt-control P0", extra="pilot")
         _validate_production_bf16_contract(self.whitebox)
@@ -830,6 +903,8 @@ class ProductionP0Adapter:
             raise ValueError("production soft prompt must use FP32")
         if intervention is not None and intervention.path not in {"direct", "propagated"}:
             raise ValueError("production intervention path is unsupported")
+        if state_projector is not None and not compute_gradients:
+            raise ValueError("state projector requires production gradients")
 
         device = self.whitebox.input_embeddings.weight.device
         input_ids = batch.input_ids.to(device=device)
@@ -838,9 +913,13 @@ class ProductionP0Adapter:
         prompt_variable.requires_grad_(compute_gradients)
         prompt_for_model = prompt_variable.to(dtype=base_embeddings.dtype).unsqueeze(0)
         insert = int(batch.insert_index)
-        inputs_embeds = torch.cat(
-            [base_embeddings[:, :insert], prompt_for_model, base_embeddings[:, insert:]],
-            dim=1,
+        inputs_embeds = _place_prompt_rows(
+            torch,
+            base_embeddings,
+            prompt_for_model,
+            insert_index=insert,
+            target_start=int(batch.target_start),
+            placement=prompt_placement,
         )
         prompt_length = int(prompt_for_model.shape[1])
         attention = batch.attention_mask.to(device=device).unsqueeze(0)
@@ -849,9 +928,13 @@ class ProductionP0Adapter:
             dtype=attention.dtype,
             device=device,
         )
-        attention = torch.cat(
-            [attention[:, :insert], prompt_attention, attention[:, insert:]],
-            dim=1,
+        attention = _place_prompt_rows(
+            torch,
+            attention,
+            prompt_attention,
+            insert_index=insert,
+            target_start=int(batch.target_start),
+            placement=prompt_placement,
         )
 
         first_layer: dict[str, Any] = {}
@@ -928,6 +1011,7 @@ class ProductionP0Adapter:
                     prompt_variable=prompt_variable,
                     first_layer=first_layer,
                     summaries=summaries,
+                    state_projector=state_projector,
                 )
         finally:
             for handle in reversed(handles):
@@ -947,6 +1031,7 @@ class ProductionP0Adapter:
         prompt_variable: Any,
         first_layer: dict[str, Any],
         summaries: dict[int, LayerStateSummary],
+        state_projector: Any | None,
     ) -> ProductionForwardResult:
         if len(summaries) != len(self.whitebox.layer_handles):
             raise ValueError("selective layer hooks did not observe every named layer")
@@ -1018,7 +1103,7 @@ class ProductionP0Adapter:
         if not torch.isfinite(scalar) or not torch.isfinite(mean_gold_ll):
             raise ValueError("production scalar readout or supervised loss is non-finite")
 
-        if compute_gradients:
+        if compute_gradients and state_projector is None:
             prompt_gradient, readout_gradient, first_gradient = torch.autograd.grad(
                 scalar,
                 (prompt_variable, readout_states, first_state),
@@ -1026,6 +1111,35 @@ class ProductionP0Adapter:
                 create_graph=False,
                 allow_unused=False,
             )
+        elif compute_gradients:
+            readout_gradient, first_gradient = torch.autograd.grad(
+                scalar,
+                (readout_states, first_state),
+                retain_graph=True,
+                create_graph=False,
+                allow_unused=False,
+            )
+            projector = torch.as_tensor(
+                state_projector,
+                dtype=torch.float32,
+                device=readout_states.device,
+            )
+            hidden_size = int(readout_states.shape[1])
+            if tuple(int(value) for value in projector.shape) != (
+                hidden_size,
+                hidden_size,
+            ) or not bool(torch.isfinite(projector).all().item()):
+                raise ValueError("state projector must be a finite hidden-size square matrix")
+            projected_direction = readout_gradient.detach().to(dtype=torch.float32) @ projector
+            auxiliary_scalar = (readout_states * projected_direction).sum()
+            (prompt_gradient,) = torch.autograd.grad(
+                auxiliary_scalar,
+                prompt_variable,
+                retain_graph=False,
+                create_graph=False,
+                allow_unused=False,
+            )
+        if compute_gradients:
             for name, gradient in (
                 ("prompt", prompt_gradient),
                 ("readout-state", readout_gradient),
@@ -1156,6 +1270,8 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=ExactTensorIntervention(path=path, tensor=None),
             compute_gradients=False,
+            state_projector=None,
+            prompt_placement="prefix",
         )
         noop = self._forward_impl(
             batch,
@@ -1163,6 +1279,8 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=ExactTensorIntervention(path=path, tensor=torch.zeros_like(delta)),
             compute_gradients=False,
+            state_projector=None,
+            prompt_placement="prefix",
         )
         positive = self._forward_impl(
             batch,
@@ -1170,6 +1288,8 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=ExactTensorIntervention(path=path, tensor=delta),
             compute_gradients=False,
+            state_projector=None,
+            prompt_placement="prefix",
         )
         negative = self._forward_impl(
             batch,
@@ -1177,6 +1297,8 @@ class ProductionP0Adapter:
             readout=readout,
             intervention=ExactTensorIntervention(path=path, tensor=-delta),
             compute_gradients=False,
+            state_projector=None,
+            prompt_placement="prefix",
         )
         identity_error = _forward_max_error(baseline, identity)
         noop_error = _forward_max_error(baseline, noop)
@@ -1191,9 +1313,7 @@ class ProductionP0Adapter:
             reasons.append("identity_control_failed")
         if noop_error > P0_IDENTITY_TOLERANCE:
             reasons.append("noop_control_failed")
-        if not (
-            positive_delta > absolute_tolerance and negative_delta < -absolute_tolerance
-        ):
+        if not (positive_delta > absolute_tolerance and negative_delta < -absolute_tolerance):
             reasons.append("direction_control_failed")
         if not math.isfinite(relative_error) or (
             relative_error > P0_FINITE_DIFFERENCE_RELATIVE_TOLERANCE
@@ -1440,19 +1560,11 @@ def _validate_bound_identity(identity: P0ItemIdentity) -> None:
         raise ValueError("bound P0 batch sequences must have one equal non-zero length")
     if any(value != 1 for value in binding.attention_mask):
         raise ValueError("bound P0 attention mask must contain only ones")
-    if not (
-        0
-        <= binding.insert_index
-        < binding.target_start
-        < binding.target_end
-        <= length
-    ):
+    if not (0 <= binding.insert_index < binding.target_start < binding.target_end <= length):
         raise ValueError("bound P0 batch boundaries are inconsistent")
     if binding.pre_answer_index != binding.target_start - 1:
         raise ValueError("bound P0 pre-answer boundary is inconsistent")
-    for index, (input_id, label) in enumerate(
-        zip(binding.input_ids, binding.labels, strict=True)
-    ):
+    for index, (input_id, label) in enumerate(zip(binding.input_ids, binding.labels, strict=True)):
         if any(
             isinstance(value, bool) or not isinstance(value, int)
             for value in (input_id, binding.attention_mask[index], label)
@@ -1508,9 +1620,7 @@ def aggregate_required_task_p0(
         or {identity.item_id for identity in actual_identities}
         != {identity.item_id for identity in expected_identities}
     ):
-        raise ValueError(
-            "required P0 results must exactly match the 32 calibration_p0 identities"
-        )
+        raise ValueError("required P0 results must exactly match the 32 calibration_p0 identities")
     for item in items:
         if item.direct.path != "direct" or item.propagated.path != "propagated":
             raise ValueError("required P0 aggregation found invalid path identities")
@@ -1574,9 +1684,7 @@ def select_minimum_common_scale(
             try:
                 canonical = canonical_task(task)
             except ValueError as exc:
-                raise ValueError(
-                    "frozen production P0 outcomes contain an unknown task"
-                ) from exc
+                raise ValueError("frozen production P0 outcomes contain an unknown task") from exc
             if canonical in canonical_outcomes:
                 raise ValueError("frozen production P0 outcomes contain duplicate task aliases")
             if not isinstance(raw_counts, tuple) or len(raw_counts) != 2:
@@ -1596,9 +1704,7 @@ def select_minimum_common_scale(
                 )
             canonical_outcomes[canonical] = (passed, total)
         if set(canonical_outcomes) != {"ECQA", "MATH-500"}:
-            raise ValueError(
-                "frozen production P0 outcomes must contain exactly ECQA and MATH-500"
-            )
+            raise ValueError("frozen production P0 outcomes must contain exactly ECQA and MATH-500")
         validated[scale] = canonical_outcomes
 
     for scale in PRODUCTION_P0_SCALE_GRID:

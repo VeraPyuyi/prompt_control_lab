@@ -27,8 +27,11 @@ from promptcontrollab.prompt_control_production_data import (
 from promptcontrollab.prompt_control_production_subspace import (
     PRODUCTION_RANK_GRID,
     CrossFittedProductionSubspace,
+    ProductionSubspaceMomentSnapshot,
     RankCrossValidationCandidate,
+    create_production_subspace_accumulator,
     fit_cross_fitted_production_subspace,
+    restore_production_subspace_accumulator,
     select_one_se_rank,
     validate_cross_fitted_production_subspace,
 )
@@ -196,3 +199,49 @@ def test_crossfit_fails_closed_when_fold_training_moment_lacks_rank_32() -> None
             _canonical_deltas(plan, rank_one=True),
             hidden_dimension=40,
         )
+
+
+def test_resumable_accumulator_matches_single_pass_factory() -> None:
+    plan = _plan()
+    observations = tuple(_canonical_deltas(plan))
+    expected = fit_cross_fitted_production_subspace(
+        plan,
+        iter(observations),
+        hidden_dimension=40,
+    )
+    accumulator = create_production_subspace_accumulator(plan, hidden_dimension=40)
+    per_draw = 168 * 2
+    for draw_id in range(11):
+        start = draw_id * per_draw
+        accumulator.add_complete_draw(draw_id, iter(observations[start : start + per_draw]))
+    snapshot = accumulator.snapshot()
+    assert isinstance(snapshot, ProductionSubspaceMomentSnapshot)
+    assert snapshot.completed_draws == 11
+
+    restored = restore_production_subspace_accumulator(
+        plan,
+        hidden_dimension=40,
+        snapshot=snapshot,
+    )
+    for draw_id in range(11, 32):
+        start = draw_id * per_draw
+        restored.add_complete_draw(draw_id, iter(observations[start : start + per_draw]))
+    actual = restored.finalize()
+
+    assert actual.rank == expected.rank
+    assert actual.observation_count == expected.observation_count
+    np.testing.assert_allclose(actual.second_moment, expected.second_moment)
+    np.testing.assert_allclose(actual.projector, expected.projector)
+    assert actual.candidates == expected.candidates
+
+
+def test_resumable_accumulator_rejects_partial_or_out_of_order_draw() -> None:
+    plan = _plan()
+    observations = tuple(_canonical_deltas(plan))
+    accumulator = create_production_subspace_accumulator(plan, hidden_dimension=40)
+
+    with pytest.raises(ValueError, match="complete canonical draw"):
+        accumulator.add_complete_draw(0, iter(observations[:17]))
+    accumulator = create_production_subspace_accumulator(plan, hidden_dimension=40)
+    with pytest.raises(ValueError, match="next canonical draw"):
+        accumulator.add_complete_draw(1, iter(observations[: 168 * 2]))

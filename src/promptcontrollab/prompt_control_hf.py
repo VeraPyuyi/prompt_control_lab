@@ -22,6 +22,7 @@ QWEN_MODEL_ID = "Qwen/Qwen3.5-9B"
 PILOT_TRANSFORMERS_VERSION = "5.15.1"
 
 ReadoutKind = Literal["choice_log_odds", "gold_log_likelihood"]
+PromptPlacement = Literal["prefix", "pre_answer", "split_4_4"]
 
 
 @dataclass(frozen=True)
@@ -449,6 +450,7 @@ class WhiteBoxAdapter:
         compute_prompt_gradient: bool = True,
         compute_state_gradients: bool = False,
         state_gradient_indices: Sequence[int] | None = None,
+        prompt_placement: PromptPlacement = "prefix",
     ) -> WhiteBoxResult:
         """Run a pure-text ``inputs_embeds`` forward and return explicit white-box state."""
 
@@ -493,9 +495,13 @@ class WhiteBoxAdapter:
         model_dtype = base_embeddings.dtype
         prompt_for_model = prompt_variable.to(dtype=model_dtype).unsqueeze(0)
         insert = batch.insert_index
-        inputs_embeds = torch.cat(
-            [base_embeddings[:, :insert], prompt_for_model, base_embeddings[:, insert:]],
-            dim=1,
+        inputs_embeds = _place_prompt_rows(
+            torch,
+            base_embeddings,
+            prompt_for_model,
+            insert_index=insert,
+            target_start=batch.target_start,
+            placement=prompt_placement,
         )
         prompt_length = int(prompt_for_model.shape[1])
         attention = batch.attention_mask.to(device=device).unsqueeze(0)
@@ -504,9 +510,13 @@ class WhiteBoxAdapter:
             dtype=attention.dtype,
             device=device,
         )
-        attention = torch.cat(
-            [attention[:, :insert], prompt_attention, attention[:, insert:]],
-            dim=1,
+        attention = _place_prompt_rows(
+            torch,
+            attention,
+            prompt_attention,
+            insert_index=insert,
+            target_start=batch.target_start,
+            placement=prompt_placement,
         )
         labels = batch.labels.to(device=device).unsqueeze(0)
         prompt_labels = torch.full(
@@ -515,7 +525,14 @@ class WhiteBoxAdapter:
             dtype=labels.dtype,
             device=device,
         )
-        labels = torch.cat([labels[:, :insert], prompt_labels, labels[:, insert:]], dim=1)
+        labels = _place_prompt_rows(
+            torch,
+            labels,
+            prompt_labels,
+            insert_index=insert,
+            target_start=batch.target_start,
+            placement=prompt_placement,
+        )
 
         handles: list[Any] = []
         for prepared_intervention in prepared_interventions:
@@ -649,6 +666,8 @@ class WhiteBoxAdapter:
         batch: SupervisedBatch,
         soft_prompt: Any,
         max_new_tokens: int,
+        *,
+        prompt_placement: PromptPlacement = "prefix",
     ) -> str:
         """Greedily decode from the pre-answer prefix using the text backbone only."""
 
@@ -663,9 +682,13 @@ class WhiteBoxAdapter:
             raise ValueError("soft prompt shape does not match greedy decoder hidden size")
         prompt_for_model = prompt.to(dtype=base.dtype).unsqueeze(0)
         insert = batch.insert_index
-        embeddings = torch.cat(
-            [base[:, :insert], prompt_for_model, base[:, insert:]],
-            dim=1,
+        embeddings = _place_prompt_rows(
+            torch,
+            base,
+            prompt_for_model,
+            insert_index=insert,
+            target_start=batch.target_start,
+            placement=prompt_placement,
         )
         generated: list[int] = []
         raw_eos = getattr(self.tokenizer, "eos_token_id", None)
@@ -838,6 +861,43 @@ class WhiteBoxAdapter:
             positive_readout_delta=positive.readout_value - baseline.readout_value,
             negative_readout_delta=negative.readout_value - baseline.readout_value,
         )
+
+
+def _place_prompt_rows(
+    torch: Any,
+    base: Any,
+    prompt: Any,
+    *,
+    insert_index: int,
+    target_start: int,
+    placement: PromptPlacement,
+) -> Any:
+    """Insert all eight repair rows at the frozen protocol positions."""
+
+    if placement not in {"prefix", "pre_answer", "split_4_4"}:
+        raise ValueError("prompt placement is outside the frozen repair protocol")
+    if base.ndim != 2 and base.ndim != 3:
+        raise ValueError("prompt placement expects a batched sequence tensor")
+    if prompt.ndim != base.ndim or int(prompt.shape[0]) != int(base.shape[0]):
+        raise ValueError("prompt placement batch dimensions do not align")
+    if not 0 <= insert_index < target_start <= int(base.shape[1]):
+        raise ValueError("prompt placement boundaries are invalid")
+    pieces: tuple[Any, ...]
+    if placement == "prefix":
+        pieces = (base[:, :insert_index], prompt, base[:, insert_index:])
+    elif placement == "pre_answer":
+        pieces = (base[:, :target_start], prompt, base[:, target_start:])
+    else:
+        if int(prompt.shape[1]) != 8:
+            raise ValueError("split repair placement requires exactly eight prompt rows")
+        pieces = (
+            base[:, :insert_index],
+            prompt[:, :4],
+            base[:, insert_index:target_start],
+            prompt[:, 4:],
+            base[:, target_start:],
+        )
+    return torch.cat(pieces, dim=1)
 
 
 @dataclass(frozen=True)
