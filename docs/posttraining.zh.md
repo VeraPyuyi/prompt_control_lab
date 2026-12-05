@@ -127,6 +127,9 @@ pilot 中的 `trajectory` 指最终 hidden layer 里相邻 prompt token 的表�
 会对 teacher-forced 与 free-generation 使用同一套任务评分器：GSM8K 提取最终数值答案，格式任务
 执行区分大小写的严格字符串匹配。如果输出用满 generation budget 仍没有 EOS，工具会记录 saturation；
 默认 policy 会把任何 saturation 视为评分依据不足，而不会把解码预算限制静默算成 checkpoint 失败。
+新的 checkpoint `metrics.json` 会附带 `score_by_saturation_by_slice`，按任务类型分别记录
+达到预算上限与未达到上限时的通过和失败数。达到上限且未通过不代表延长解码后仍会失败；
+旧的汇总记录无法还原这些计数。新增指标不改变评分规则或门槛。
 
 受控协议固定 seeds `0,1,2` 和 `initial/mid/final` 三个 checkpoint 阶段。完整运行会生成九个 checkpoint 目录、六个 initial-to-mid/final 门禁、保守的跨 seed `pilot_summary.json/html` 和 `decision_trace.json`。
 

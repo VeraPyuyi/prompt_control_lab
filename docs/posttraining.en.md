@@ -133,7 +133,11 @@ generation-mismatch value applies the same task-specific scorer to teacher-force
 free-generation answers: final-number extraction for GSM8K and strict, case-sensitive string
 equality for format fixtures. Outputs that consume the full generation budget without EOS are
 counted as saturated; the default policy treats any saturation as insufficient scoring evidence
-rather than silently converting a decode-budget limit into checkpoint failure.
+rather than silently converting a decode-budget limit into checkpoint failure. New checkpoint
+`metrics.json` files also report `score_by_saturation_by_slice`, with four observed pass/fail
+counts split by saturation for each task slice. A saturated failure does not tell us whether a
+longer decode would pass. Historical aggregate-only artifacts cannot recover these counts;
+the additional metric does not change scoring or gate thresholds.
 
 The controlled protocol fixes seeds `0,1,2` and checkpoints `initial/mid/final`. A completed run creates nine checkpoint directories, six initial-to-mid/final gates, a conservative cross-seed `pilot_summary.json/html`, and `decision_trace.json`.
 
