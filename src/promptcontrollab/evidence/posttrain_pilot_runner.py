@@ -623,6 +623,7 @@ def _evaluate_checkpoint(
     latencies_ms: list[float] = []
     representation_sum: list[float] | None = None
     by_slice: dict[str, list[float]] = defaultdict(list)
+    score_saturation_rows: dict[str, list[tuple[float, bool]]] = defaultdict(list)
     device = next(model.parameters()).device
     with torch_module.no_grad():
         for row in rows:
@@ -645,17 +646,19 @@ def _evaluate_checkpoint(
             prompt_length = encoded["input_ids"].shape[1]
             new_tokens = generated.sequences[0, prompt_length:]
             generated_lengths.append(float(new_tokens.numel()))
-            if _generation_saturated(
+            saturated = _generation_saturated(
                 new_tokens,
                 budget=generation_budget,
                 eos_token_id=tokenizer.eos_token_id,
-            ):
+            )
+            if saturated:
                 generation_saturated_count += 1
             output = tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
             expected = str(row["answer"]).strip()
             score = score_pilot_output(output, expected, task_slice)
             scores.append(score)
             by_slice[task_slice].append(score)
+            score_saturation_rows[task_slice].append((score, saturated))
             probabilities = [
                 float(logits[0].softmax(dim=-1).max().item()) for logits in generated.scores
             ]
@@ -725,6 +728,7 @@ def _evaluate_checkpoint(
             "n": len(scores),
             "sample_hash": sample_hash,
             "by_slice": {name: _mean(values) for name, values in sorted(by_slice.items())},
+            "score_by_saturation_by_slice": _score_by_saturation(score_saturation_rows),
         },
     )
     write_json(
@@ -822,6 +826,26 @@ def _generation_budget(task_slice: str) -> int:
     if normalized in {"gsm8k", "math", "arithmetic"}:
         return 192
     return 64
+
+
+def _score_by_saturation(
+    rows: dict[str, list[tuple[float, bool]]],
+) -> dict[str, dict[str, int]]:
+    """Count observed binary scores by slice and decode-budget saturation."""
+    result: dict[str, dict[str, int]] = {}
+    for name, values in sorted(rows.items()):
+        counts = {
+            "saturated_pass": 0,
+            "saturated_fail": 0,
+            "not_saturated_pass": 0,
+            "not_saturated_fail": 0,
+        }
+        for score, saturated in values:
+            condition = "saturated" if saturated else "not_saturated"
+            outcome = "pass" if score == 1.0 else "fail"
+            counts[f"{condition}_{outcome}"] += 1
+        result[name] = counts
+    return result
 
 
 def _generation_saturated(

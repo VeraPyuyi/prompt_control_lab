@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -31,6 +34,7 @@ from promptcontrollab.evidence.posttrain_pilot_runner import (
     _generation_budget,
     _generation_saturated,
     _representation_shift,
+    _score_by_saturation,
 )
 
 
@@ -383,6 +387,94 @@ def test_generation_budget_and_saturation_are_task_aware() -> None:
     assert _generation_saturated([10, 11, 2], budget=3, eos_token_id=2) is False
     assert _generation_saturated([10, 11, 12], budget=3, eos_token_id=2) is True
     assert _generation_saturated([10, 11], budget=3, eos_token_id=2) is False
+
+
+def test_score_by_saturation_keeps_failures_and_budget_stops_distinct() -> None:
+    rows = {
+        "format_following": [(0.0, True), (0.0, False)],
+        "gsm8k": [(1.0, True), (0.0, True), (1.0, False)],
+    }
+
+    assert _score_by_saturation(rows) == {
+        "format_following": {
+            "saturated_pass": 0,
+            "saturated_fail": 1,
+            "not_saturated_pass": 0,
+            "not_saturated_fail": 1,
+        },
+        "gsm8k": {
+            "saturated_pass": 1,
+            "saturated_fail": 1,
+            "not_saturated_pass": 1,
+            "not_saturated_fail": 0,
+        },
+    }
+    assert _score_by_saturation({}) == {}
+
+
+def test_checkpoint_metrics_record_observed_score_and_saturation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tokenizer = MagicMock(eos_token_id=2, pad_token_id=2)
+    tokenizer.return_value = {"input_ids": MagicMock(shape=(1, 2))}
+    tokenizer.decode.side_effect = ["LABEL: NO", "LABEL: YES", "The answer is 42."]
+    model = MagicMock()
+    model.parameters.return_value = iter([SimpleNamespace(device="cpu")])
+    final_layer = model.return_value.hidden_states[-1][0].float().detach().cpu()
+    final_layer.tolist.return_value = [
+        [1.0, 2.0],
+        [2.0, 1.0],
+    ]
+    final_layer.mean.return_value.tolist.return_value = [1.5, 1.5]
+    for_generate = []
+    for values in ([10] * 64, [10] * 63 + [2], [10]):
+        tokens = MagicMock()
+        tokens.numel.return_value = len(values)
+        tokens.tolist.return_value = values
+        generated = MagicMock(scores=[])
+        generated.sequences.__getitem__.return_value = tokens
+        for_generate.append(generated)
+    model.generate.side_effect = for_generate
+    monkeypatch.setattr(
+        posttrain_pilot_runner, "_teacher_forced_canonical_exact_match", lambda *_: 1.0
+    )
+
+    posttrain_pilot_runner._evaluate_checkpoint(
+        model=model,
+        tokenizer=tokenizer,
+        rows=[
+            {"prompt": "First", "answer": "LABEL: YES", "slice": "format_following"},
+            {"prompt": "Second", "answer": "LABEL: YES", "slice": "format_following"},
+            {"prompt": "Third", "answer": "42", "slice": "gsm8k"},
+        ],
+        out_dir=tmp_path,
+        checkpoint_id="test",
+        seed=0,
+        model_id="test",
+        model_revision="test",
+        model_snapshot_sha256="test",
+        split_hash="test",
+        sample_hash="test",
+        torch_module=SimpleNamespace(no_grad=nullcontext),
+    )
+    metrics = json.loads((tmp_path / "metrics.json").read_text())
+    assert metrics["generation_saturated_count"] == 1
+    assert metrics["generation_saturation_rate"] == pytest.approx(1 / 3)
+    assert metrics["by_slice"] == {"format_following": 0.5, "gsm8k": 1.0}
+    assert metrics["score_by_saturation_by_slice"] == {
+        "format_following": {
+            "saturated_pass": 0,
+            "saturated_fail": 1,
+            "not_saturated_pass": 1,
+            "not_saturated_fail": 0,
+        },
+        "gsm8k": {
+            "saturated_pass": 0,
+            "saturated_fail": 0,
+            "not_saturated_pass": 1,
+            "not_saturated_fail": 0,
+        },
+    }
 
 
 def test_gpu_idle_validation_requires_two_matching_idle_snapshots() -> None:
