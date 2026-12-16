@@ -1,0 +1,809 @@
+diff --git a/src/promptcontrollab/audit/audit_diff.py b/src/promptcontrollab/audit/audit_diff.py
+index af87fe4..33d302a 100644
+--- a/src/promptcontrollab/audit/audit_diff.py
++++ b/src/promptcontrollab/audit/audit_diff.py
+@@ -212,6 +212,22 @@ def _run_test_commands(
+     timeout_seconds: int,
+     allow_shell: bool,
+ ) -> tuple[list[str], bool | None, list[JsonDict]]:
++    """Run explicitly authorized test commands and capture bounded results.
++
++    Args:
++        repo: Repository used as the command working directory.
++        commands: Test commands explicitly supplied by the caller.
++        timeout_seconds: Maximum duration allowed for each command.
++        allow_shell: Whether shell syntax is explicitly permitted.
++
++    Returns:
++        Executed command labels, aggregate pass state, and redacted result details.
++
++    Notes:
++        Shell execution remains opt-in. Captured output is truncated before it
++        is written to the audit artifact.
++    """
++
+     if not commands:
+         return [], None, []
+     passed = True
+@@ -584,6 +600,12 @@ def _parse_external_secret_output(scanner: str, output: str) -> list[JsonDict]:
+ 
+ 
+ def _render_sarif(payload: JsonDict) -> JsonDict:
++    """Convert supported audit findings into a SARIF 2.1.0 document.
++
++    The conversion exposes heuristic findings for review and does not upgrade
++    them into proof of exploitability or safety.
++    """
++
+     results: list[JsonDict] = []
+     for finding in payload.get("secret_findings", []):
+         if isinstance(finding, dict):
+diff --git a/src/promptcontrollab/audit/github_app.py b/src/promptcontrollab/audit/github_app.py
+index 950f396..d376963 100644
+--- a/src/promptcontrollab/audit/github_app.py
++++ b/src/promptcontrollab/audit/github_app.py
+@@ -21,15 +21,30 @@ SUMMARY_COMMENT_MARKER = "<!-- prompt-control-lab-summary -->"
+ class PullRequestClient(Protocol):
+     """Minimal client contract used by the webhook handler."""
+ 
+-    def list_pull_files(self, repo: str, number: int) -> list[JsonDict]: ...
++    def list_pull_files(self, repo: str, number: int) -> list[JsonDict]:
++        """Return all changed files visible for a pull request."""
++
++        ...
++
++    def create_comment(self, repo: str, number: int, body: str) -> None:
++        """Create a pull-request summary comment."""
++
++        ...
++
++    def list_comments(self, repo: str, number: int) -> list[JsonDict]:
++        """Return existing issue comments associated with a pull request."""
++
++        ...
+ 
+-    def create_comment(self, repo: str, number: int, body: str) -> None: ...
++    def update_comment(self, repo: str, comment_id: int, body: str) -> None:
++        """Replace an existing pull-request summary comment."""
+ 
+-    def list_comments(self, repo: str, number: int) -> list[JsonDict]: ...
++        ...
+ 
+-    def update_comment(self, repo: str, comment_id: int, body: str) -> None: ...
++    def add_labels(self, repo: str, number: int, labels: list[str]) -> None:
++        """Add review labels to a pull request."""
+ 
+-    def add_labels(self, repo: str, number: int, labels: list[str]) -> None: ...
++        ...
+ 
+     def create_check_run(
+         self,
+@@ -40,7 +55,10 @@ class PullRequestClient(Protocol):
+         conclusion: str,
+         title: str,
+         summary: str,
+-    ) -> None: ...
++    ) -> None:
++        """Create a completed PromptControlLab check run for a commit."""
++
++        ...
+ 
+ 
+ def verify_webhook_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
+diff --git a/src/promptcontrollab/control/control_analysis.py b/src/promptcontrollab/control/control_analysis.py
+index 22c5847..8fe0324 100644
+--- a/src/promptcontrollab/control/control_analysis.py
++++ b/src/promptcontrollab/control/control_analysis.py
+@@ -1076,6 +1076,12 @@ def _stability_confidence(meaningful_events: int, guards: list[JsonDict]) -> str
+ 
+ 
+ def _classify_stability(signals: JsonDict) -> str:
++    """Classify run stability from bounded observable execution signals.
++
++    The classification is a governance heuristic over recorded events. It is
++    not a mathematical certificate of convergence for the underlying model.
++    """
++
+     observed = cast(int, signals["observed_events"])
+     meaningful = cast(int, signals["meaningful_events"])
+     repeated = cast(JsonDict, signals["repeated_tool_calls"])
+@@ -1241,6 +1247,8 @@ def _complete_safe_preflight(preflight: JsonDict, run: JsonDict) -> bool:
+ 
+ 
+ def _complete_attribution_evidence(attribution: JsonDict, run_id: str) -> bool:
++    """Validate that attribution evidence is internally complete for a run."""
++
+     if attribution.get("schema") != AttributionReport.SCHEMA:
+         return False
+     if attribution.get("run_id") != run_id or not _safe_summary(attribution.get("summary")):
+@@ -1296,6 +1304,8 @@ def _complete_attribution_evidence(attribution: JsonDict, run_id: str) -> bool:
+ 
+ 
+ def _complete_stability_evidence(stability: JsonDict, run_id: str) -> bool:
++    """Validate that stability evidence is internally complete for a run."""
++
+     if stability.get("schema") != StabilityReport.SCHEMA:
+         return False
+     if stability.get("run_id") != run_id:
+diff --git a/src/promptcontrollab/control/control_benchmark.py b/src/promptcontrollab/control/control_benchmark.py
+index 7dea36b..ed797ff 100644
+--- a/src/promptcontrollab/control/control_benchmark.py
++++ b/src/promptcontrollab/control/control_benchmark.py
+@@ -120,6 +120,13 @@ def _read_json_object(path: Path, description: str) -> JsonDict:
+ 
+ 
+ def _read_events(path: Path) -> list[JsonDict]:
++    """Read and validate an ordered benchmark event fixture.
++
++    Raises:
++        ControlBenchmarkError: If the fixture is unreadable, malformed, or has
++            invalid event sequencing.
++    """
++
+     try:
+         lines = path.read_text(encoding="utf-8-sig").splitlines()
+     except (OSError, UnicodeError) as exc:
+diff --git a/src/promptcontrollab/control/control_bridge.py b/src/promptcontrollab/control/control_bridge.py
+index d23a70a..f28f742 100644
+--- a/src/promptcontrollab/control/control_bridge.py
++++ b/src/promptcontrollab/control/control_bridge.py
+@@ -65,6 +65,19 @@ class ControlBridge:
+         )
+ 
+     def dispatch(self, method: str, params: JsonDict) -> JsonDict:
++        """Dispatch one versioned bridge request to its local handler.
++
++        Args:
++            method: JSON-RPC method name exposed by the bridge.
++            params: Redacted method parameters.
++
++        Returns:
++            A JSON-compatible bridge response.
++
++        Raises:
++            ValueError: If the method or its parameters are unsupported.
++        """
++
+         if method == "health":
+             return {"status": "ok", "protocol": BRIDGE_PROTOCOL}
+         if method == "harness_session_start":
+@@ -124,6 +137,8 @@ class ControlBridge:
+         raise MethodNotFoundError(f"Unknown bridge method: {method}")
+ 
+     def _harness_session_start(self, params: JsonDict) -> JsonDict:
++        """Create a controlled Harness session after validating its safety contract."""
++
+         from promptcontrollab.harness_integration import HARNESS_COMMIT, HARNESS_VERSION
+ 
+         session_id = _required_string(params, "session_id")
+@@ -223,6 +238,8 @@ class ControlBridge:
+         return {"run_id": run_id, "status": session.run.status}
+ 
+     def _harness_pre_step(self, params: JsonDict) -> JsonDict:
++        """Apply prompt preflight before a Harness model step is allowed to run."""
++
+         run_id = _required_string(params, "run_id")
+         session_id = _required_string(params, "session_id")
+         context = self._harness_context(run_id, session_id)
+diff --git a/src/promptcontrollab/control/control_events.py b/src/promptcontrollab/control/control_events.py
+index 569dbce..8fec0e3 100644
+--- a/src/promptcontrollab/control/control_events.py
++++ b/src/promptcontrollab/control/control_events.py
+@@ -57,10 +57,14 @@ class EventLog:
+         self.lock_path = path.with_name(path.name + ".lock")
+ 
+     def read(self) -> list[ControlEvent]:
++        """Read all persisted events while holding the event-log lock."""
++
+         with self._locked():
+             return self._read_unlocked()
+ 
+     def append(self, event: ControlEvent) -> bool:
++        """Append an event unless its stable identity was already recorded."""
++
+         with self._locked():
+             existing = self._read_unlocked()
+             return self._append_unlocked(event, existing)
+@@ -125,6 +129,8 @@ class EventLog:
+             return appended
+ 
+     def next_sequence(self) -> int:
++        """Return the next sequence number under the event-log lock."""
++
+         with self._locked():
+             return len(self._read_unlocked()) + 1
+ 
+diff --git a/src/promptcontrollab/control/control_index.py b/src/promptcontrollab/control/control_index.py
+index 40cf984..493a669 100644
+--- a/src/promptcontrollab/control/control_index.py
++++ b/src/promptcontrollab/control/control_index.py
+@@ -34,6 +34,8 @@ class RunIndex:
+         self.path = path
+ 
+     def rebuild(self, runs_root: Path) -> int:
++        """Rebuild the query index from canonical control-run artifacts."""
++
+         ensure_dir(self.path.parent)
+         records = [
+             self._record(path.parent) for path in sorted(runs_root.rglob("control_run.json"))
+@@ -96,6 +98,8 @@ class RunIndex:
+         return record
+ 
+     def get(self, run_id: str) -> JsonDict | None:
++        """Return one indexed control run, or ``None`` when it is absent."""
++
+         if not self.path.exists():
+             return None
+         with closing(self._connect()) as connection, connection:
+diff --git a/src/promptcontrollab/control/control_protocol.py b/src/promptcontrollab/control/control_protocol.py
+index dd77eae..3a0ae7d 100644
+--- a/src/promptcontrollab/control/control_protocol.py
++++ b/src/promptcontrollab/control/control_protocol.py
+@@ -251,6 +251,8 @@ class ControlRun:
+         created_at: str | None = None,
+         status: str = "initialized",
+     ) -> ControlRun:
++        """Create a validated control-run record with redacted metadata."""
++
+         return cls(
+             run_id=run_id,
+             created_at=created_at or utc_now(),
+@@ -264,6 +266,8 @@ class ControlRun:
+         )
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the control run to its versioned persistence schema."""
++
+         return {
+             "schema": self.SCHEMA,
+             "run_id": self.run_id,
+@@ -279,6 +283,8 @@ class ControlRun:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> ControlRun:
++        """Create a control run from its validated persistence schema."""
++
+         _schema(value, cls.SCHEMA)
+         return cls.create(
+             run_id=_string(value.get("run_id"), "run_id"),
+@@ -324,6 +330,8 @@ class ControlEvent:
+         timestamp: str | None = None,
+         idempotency_key: str | None = None,
+     ) -> ControlEvent:
++        """Create a deterministic, redacted control event."""
++
+         safe_payload = cast(JsonDict, redact_sensitive(payload))
+         resolved_timestamp = timestamp or utc_now()
+         event_id = _canonical_event_id(
+@@ -345,6 +353,8 @@ class ControlEvent:
+         )
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the control event to its versioned persistence schema."""
++
+         return {
+             "schema": self.SCHEMA,
+             "run_id": self.run_id,
+@@ -358,6 +368,8 @@ class ControlEvent:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> ControlEvent:
++        """Create a control event from its validated persistence schema."""
++
+         _schema(value, cls.SCHEMA)
+         sequence = value.get("sequence")
+         if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 1:
+@@ -495,6 +507,8 @@ class AttributionReport:
+         object.__setattr__(self, "factors", redact_sensitive(self.factors))
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the attribution report with sensitive fields redacted."""
++
+         return {
+             "schema": self.SCHEMA,
+             "run_id": self.run_id,
+@@ -505,6 +519,8 @@ class AttributionReport:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> AttributionReport:
++        """Create an attribution report from its validated persistence schema."""
++
+         _schema(value, cls.SCHEMA)
+         factors = value.get("factors")
+         if not isinstance(factors, list) or not all(isinstance(item, dict) for item in factors):
+@@ -533,6 +549,8 @@ class StabilityReport:
+         object.__setattr__(self, "signals", redact_sensitive(self.signals))
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the stability report with sensitive fields redacted."""
++
+         return {
+             "schema": self.SCHEMA,
+             "run_id": self.run_id,
+@@ -543,6 +561,8 @@ class StabilityReport:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> StabilityReport:
++        """Create a stability report from its validated persistence schema."""
++
+         _schema(value, cls.SCHEMA)
+         return cls(
+             run_id=_string(value.get("run_id"), "run_id"),
+@@ -564,6 +584,8 @@ class ControlDecision:
+     reasons: list[str]
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the control decision to its versioned persistence schema."""
++
+         return {
+             "schema": self.SCHEMA,
+             "run_id": self.run_id,
+@@ -574,6 +596,8 @@ class ControlDecision:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> ControlDecision:
++        """Create a control decision from its validated persistence schema."""
++
+         _schema(value, cls.SCHEMA)
+         return cls(
+             run_id=_string(value.get("run_id"), "run_id"),
+diff --git a/src/promptcontrollab/control/control_workflow.py b/src/promptcontrollab/control/control_workflow.py
+index 48dcda2..a44d93b 100644
+--- a/src/promptcontrollab/control/control_workflow.py
++++ b/src/promptcontrollab/control/control_workflow.py
+@@ -436,6 +436,12 @@ def finalize_incomplete_control_session(
+ 
+ 
+ def _finalize_control_session_locked(session: ControlSession) -> JsonDict:
++    """Finalize a control session while its lifecycle lock remains held.
++
++    The function derives attribution, stability, audit, and decision artifacts
++    from the same immutable event snapshot before transitioning run status.
++    """
++
+     current = ControlRun.from_json(read_json(session.run_dir / "control_run.json"))
+     if current.status == "finalized":
+         return control_status(ControlSession(session.run_dir, current))
+diff --git a/src/promptcontrollab/core/schemas.py b/src/promptcontrollab/core/schemas.py
+index c23e109..d32d4fa 100644
+--- a/src/promptcontrollab/core/schemas.py
++++ b/src/promptcontrollab/core/schemas.py
+@@ -35,6 +35,8 @@ class TaskRecord:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> TaskRecord:
++        """Create a task record from a validated JSON object."""
++
+         known = {"id", "input", "expected", "slice", "meta"}
+         meta_value = value.get("meta", {})
+         if not isinstance(meta_value, dict):
+@@ -51,6 +53,8 @@ class TaskRecord:
+         )
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the task record to a JSON-compatible object."""
++
+         return {
+             "id": self.id,
+             "input": self.input,
+@@ -74,6 +78,8 @@ class PredictionRecord:
+     model: JsonDict = field(default_factory=dict)
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the prediction record to a JSON-compatible object."""
++
+         return {
+             "id": self.id,
+             "output": self.output,
+@@ -87,6 +93,8 @@ class PredictionRecord:
+ 
+     @classmethod
+     def from_json(cls, value: JsonDict) -> PredictionRecord:
++        """Create a prediction record from a validated JSON object."""
++
+         raw_score = value.get("score")
+         if not isinstance(raw_score, int | float):
+             msg = "Prediction field `score` must be numeric"
+@@ -120,6 +128,8 @@ class MetricSummary:
+     by_slice: dict[str, float]
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the metric summary to a JSON-compatible object."""
++
+         return {
+             "count": self.count,
+             "mean_score": self.mean_score,
+diff --git a/src/promptcontrollab/evaluation/gate.py b/src/promptcontrollab/evaluation/gate.py
+index aae0f9f..534f2e8 100644
+--- a/src/promptcontrollab/evaluation/gate.py
++++ b/src/promptcontrollab/evaluation/gate.py
+@@ -158,6 +158,12 @@ def _soft_hard_check(diagnostics: dict[str, JsonDict], policy: JsonDict) -> Json
+ 
+ 
+ def _model_provenance_check(manifest: JsonDict, policy: JsonDict) -> JsonDict:
++    """Evaluate recorded model identities against model-aware gate policy.
++
++    Returns a structured check rather than inferring any hidden provider model
++    revision from behavior.
++    """
++
+     baseline = _model_dict(manifest.get("baseline_model"))
+     candidate = _model_dict(manifest.get("candidate_model"))
+     single = _model_dict(manifest.get("model"))
+diff --git a/src/promptcontrollab/evaluation/report_model.py b/src/promptcontrollab/evaluation/report_model.py
+index cb924ae..649a1cd 100644
+--- a/src/promptcontrollab/evaluation/report_model.py
++++ b/src/promptcontrollab/evaluation/report_model.py
+@@ -158,6 +158,16 @@ def _read_optional(path: Path) -> JsonDict:
+ 
+ 
+ def _existing_artifacts(run_dir: Path, diagnostics: dict[str, JsonDict]) -> list[str]:
++    """List known report artifacts that exist for a run.
++
++    Args:
++        run_dir: Run directory containing evaluation artifacts.
++        diagnostics: Diagnostic artifacts already loaded from the run.
++
++    Returns:
++        Stable relative artifact names suitable for reports and user interfaces.
++    """
++
+     names = [
+         "manifest.json",
+         "source_manifest.json",
+diff --git a/src/promptcontrollab/evaluation/reporting.py b/src/promptcontrollab/evaluation/reporting.py
+index 5ba7390..be0bb71 100644
+--- a/src/promptcontrollab/evaluation/reporting.py
++++ b/src/promptcontrollab/evaluation/reporting.py
+@@ -408,6 +408,8 @@ def _html_recommendation_card(markdown: str) -> str:
+ 
+ 
+ def _html_dashboard(markdown: str) -> str:
++    """Render the reviewer-facing dashboard section from report Markdown."""
++
+     baseline_model = html.escape(_markdown_field(markdown, "Baseline model") or "unknown")
+     candidate_model = html.escape(_markdown_field(markdown, "Candidate model") or "unknown")
+     verified = html.escape(_markdown_field(markdown, "Model verified") or "see manifest")
+diff --git a/src/promptcontrollab/evaluation/splitting.py b/src/promptcontrollab/evaluation/splitting.py
+index 66f2481..7b5aa0b 100644
+--- a/src/promptcontrollab/evaluation/splitting.py
++++ b/src/promptcontrollab/evaluation/splitting.py
+@@ -21,6 +21,8 @@ class SplitResult:
+     seed: int
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the deterministic split and its provenance metadata."""
++
+         return {
+             "train": self.train,
+             "val": self.val,
+diff --git a/src/promptcontrollab/evaluation/statistics.py b/src/promptcontrollab/evaluation/statistics.py
+index 044793b..b4ab24b 100644
+--- a/src/promptcontrollab/evaluation/statistics.py
++++ b/src/promptcontrollab/evaluation/statistics.py
+@@ -23,6 +23,8 @@ class ComparisonResult:
+     holm_adjusted_p_value: float
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the paired comparison and its statistical interpretation."""
++
+         return {
+             "n": self.n,
+             "baseline_mean": self.baseline_mean,
+diff --git a/src/promptcontrollab/preflight/guard_policy.py b/src/promptcontrollab/preflight/guard_policy.py
+index bb55245..fc7f8ce 100644
+--- a/src/promptcontrollab/preflight/guard_policy.py
++++ b/src/promptcontrollab/preflight/guard_policy.py
+@@ -45,6 +45,8 @@ class GuardViolation:
+     source: str
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the policy violation to a JSON-compatible object."""
++
+         return {
+             "id": self.id,
+             "severity": self.severity,
+@@ -101,6 +103,18 @@ def _uses_nested_policy(path: Path) -> bool:
+ 
+ 
+ def _load_nested_policy(path: Path) -> GuardPolicy:
++    """Parse the supported dependency-free nested policy syntax.
++
++    Args:
++        path: Policy file to parse.
++
++    Returns:
++        A validated guard policy assembled from the nested YAML subset.
++
++    Raises:
++        ValueError: If the file contains unsupported or malformed policy syntax.
++    """
++
+     profile: str | None = None
+     block_at = "high"
+     review_at = "medium"
+@@ -282,6 +296,12 @@ def unique_categories(violations: list[GuardViolation]) -> list[str]:
+ 
+ 
+ def _builtin_violations(prompt: str) -> list[GuardViolation]:
++    """Detect built-in prompt risks using bounded heuristic rules.
++
++    The findings are preflight governance signals, not proof that an agent
++    action is safe or unsafe.
++    """
++
+     lowered = prompt.lower()
+     read_only_docs = _looks_like_read_only_docs(prompt, lowered)
+     violations: list[GuardViolation] = []
+diff --git a/src/promptcontrollab/preflight/prompt_context.py b/src/promptcontrollab/preflight/prompt_context.py
+index 5e7b26e..2b84972 100644
+--- a/src/promptcontrollab/preflight/prompt_context.py
++++ b/src/promptcontrollab/preflight/prompt_context.py
+@@ -17,6 +17,8 @@ class PromptContext:
+     deployment_notes: list[str]
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the prompt context to a JSON-compatible object."""
++
+         return {
+             "regressed_slices": self.regressed_slices,
+             "broken_ids": self.broken_ids,
+diff --git a/src/promptcontrollab/preflight/prompt_guard.py b/src/promptcontrollab/preflight/prompt_guard.py
+index 3f32656..2c60eaa 100644
+--- a/src/promptcontrollab/preflight/prompt_guard.py
++++ b/src/promptcontrollab/preflight/prompt_guard.py
+@@ -41,6 +41,8 @@ class PromptGuardResult:
+     required_review: bool
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the guard result to a JSON-compatible object."""
++
+         return {
+             "action": self.action,
+             "risk_level": self.risk_level,
+@@ -187,6 +189,17 @@ def _compact_guarded_prompt(
+ 
+ 
+ def _compact_coding_prompt(prompt: str, *, language: str, aggressive: bool) -> str:
++    """Rewrite a coding prompt into a compact execution-oriented structure.
++
++    Args:
++        prompt: Original prompt text.
++        language: Language used for generated structure labels.
++        aggressive: Whether to apply the most compact supported template.
++
++    Returns:
++        A compact prompt that preserves the requested coding task.
++    """
++
+     normalized = prompt.rstrip(".! \n")
+     if language == "zh":
+         task = "\u4efb\u52a1"
+diff --git a/src/promptcontrollab/preflight/prompt_improver.py b/src/promptcontrollab/preflight/prompt_improver.py
+index 2d22c07..1c4f40b 100644
+--- a/src/promptcontrollab/preflight/prompt_improver.py
++++ b/src/promptcontrollab/preflight/prompt_improver.py
+@@ -23,6 +23,8 @@ class PromptTokenReport:
+     compression_applied: bool
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the token estimate to a JSON-compatible object."""
++
+         return {
+             "original_estimated_tokens": self.original_estimated_tokens,
+             "improved_estimated_tokens": self.improved_estimated_tokens,
+@@ -49,6 +51,8 @@ class PromptImprovement:
+     token_report: PromptTokenReport
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the prompt improvement to a JSON-compatible object."""
++
+         return {
+             "original_prompt": self.original_prompt,
+             "improved_prompt": self.improved_prompt,
+diff --git a/src/promptcontrollab/provenance/model_identity.py b/src/promptcontrollab/provenance/model_identity.py
+index 1de1bfc..a3057f8 100644
+--- a/src/promptcontrollab/provenance/model_identity.py
++++ b/src/promptcontrollab/provenance/model_identity.py
+@@ -32,6 +32,8 @@ class ModelIdentity:
+     warnings: list[str] = field(default_factory=list)
+ 
+     def to_json(self) -> JsonDict:
++        """Serialize the model identity and its provenance evidence."""
++
+         return {
+             "provider": self.provider,
+             "model_id": self.model_id,
+@@ -110,6 +112,8 @@ def unknown_identity(
+     provider: str | None = None,
+     api_version: str | None = None,
+ ) -> ModelIdentity:
++    """Create an explicit unknown identity when no public model ID is available."""
++
+     return ModelIdentity(
+         provider=provider or "unknown",
+         model_id="unknown",
+@@ -130,6 +134,8 @@ def from_declared_model(
+     api_version: str | None = None,
+     source: str,
+ ) -> ModelIdentity:
++    """Create model provenance from a caller-declared public model ID."""
++
+     return ModelIdentity(
+         provider=provider or infer_provider(model_id),
+         model_id=model_id,
+@@ -148,6 +154,12 @@ def from_response_file(
+     provider: str | None = None,
+     api_version: str | None = None,
+ ) -> ModelIdentity:
++    """Extract an observed public model ID from a response JSON file.
++
++    This records what the response declares and does not prove the provider's
++    hidden weight build.
++    """
++
+     payload = read_json(path)
+     found = _find_model_field(payload)
+     if found is None:
+@@ -183,6 +195,12 @@ def from_predictions_file(
+     provider: str | None = None,
+     api_version: str | None = None,
+ ) -> ModelIdentity:
++    """Summarize observed model provenance across prediction records.
++
++    Mixed model IDs are retained as an explicit reproducibility warning rather
++    than collapsed into a single identity.
++    """
++
+     records = read_jsonl(path)
+     model_ids: set[str] = set()
+     providers: set[str] = set()
+@@ -316,6 +334,8 @@ def compare_model_identities(
+ 
+ 
+ def infer_provider(model_id: str) -> str:
++    """Infer a provider from a small set of recognizable public model prefixes."""
++
+     lowered = model_id.lower()
+     if lowered.startswith("gpt-") or lowered.startswith("o1") or lowered.startswith("o3"):
+         return "openai"
+@@ -331,6 +351,13 @@ def is_alias_model(model_id: str) -> bool:
+ 
+ 
+ def _verify_openai(identity: ModelIdentity) -> ModelIdentity:
++    """Verify that OpenAI exposes a matching public model metadata object.
++
++    Notes:
++        A successful lookup verifies the public model object only. It cannot
++        establish the provider's hidden internal weight revision.
++    """
++
+     import json
+     import os
+     import urllib.error
+diff --git a/tests/test_core_domain_docstrings.py b/tests/test_core_domain_docstrings.py
+new file mode 100644
+index 0000000..96b787b
+--- /dev/null
++++ b/tests/test_core_domain_docstrings.py
+@@ -0,0 +1,120 @@
++"""Documentation contracts for the stable canonical domain packages."""
++
++from __future__ import annotations
++
++import ast
++import io
++import re
++import tokenize
++from pathlib import Path
++
++import pytest
++
++PACKAGE_ROOT = Path(__file__).parents[1] / "src" / "promptcontrollab"
++STABLE_DOMAINS = ("core", "preflight", "provenance", "evaluation", "control", "audit")
++CJK_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
++SUMMARY_TERMINATORS = (".", "!", "?")
++
++
++def _python_sources() -> list[Path]:
++    """Return canonical Python sources covered by the documentation contract."""
++
++    return [
++        path
++        for domain in STABLE_DOMAINS
++        for path in sorted((PACKAGE_ROOT / domain).glob("*.py"))
++    ]
++
++
++def _is_tiny_property(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
++    """Return whether a method is a short property accessor exempt from the contract."""
++
++    is_property = any(
++        isinstance(decorator, ast.Name) and decorator.id == "property"
++        for decorator in node.decorator_list
++    )
++    line_count = (node.end_lineno or node.lineno) - node.lineno + 1
++    return is_property and line_count <= 10
++
++
++def _requires_docstring(
++    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
++    *,
++    scope: str,
++) -> bool:
++    """Return whether an AST definition is part of the documented API contract."""
++
++    if isinstance(node, ast.ClassDef):
++        return scope == "module" and not node.name.startswith("_")
++    if node.name.startswith("__") and node.name.endswith("__"):
++        return False
++    if scope == "public_class" and _is_tiny_property(node):
++        return False
++    if scope == "module" and not node.name.startswith("_"):
++        return True
++    if scope == "public_class" and not node.name.startswith("_"):
++        return True
++    line_count = (node.end_lineno or node.lineno) - node.lineno + 1
++    return line_count > 50
++
++
++def _definition_label(path: Path, parents: list[str], name: str, line: int) -> str:
++    """Build a compact location label for a documented definition."""
++
++    relative = path.relative_to(PACKAGE_ROOT.parent)
++    qualified_name = ".".join([*parents, name])
++    return f"{relative}:{line} ({qualified_name})"
++
++
++def _docstring_violations(path: Path) -> list[str]:
++    """Collect missing, non-English, or malformed required docstrings in one source file."""
++
++    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
++    violations: list[str] = []
++
++    def visit_body(nodes: list[ast.stmt], parents: list[str], scope: str) -> None:
++        for node in nodes:
++            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
++                continue
++            if _requires_docstring(node, scope=scope):
++                label = _definition_label(path, parents, node.name, node.lineno)
++                docstring = ast.get_docstring(node, clean=False)
++                if not docstring or not docstring.strip():
++                    violations.append(f"missing docstring: {label}")
++                else:
++                    lines = docstring.splitlines()
++                    summary = lines[0].strip()
++                    if CJK_PATTERN.search(docstring):
++                        violations.append(f"CJK text in required docstring: {label}")
++                    if not summary.endswith(SUMMARY_TERMINATORS):
++                        violations.append(f"summary must end with punctuation: {label}")
++                    if len(lines) > 1 and lines[1].strip():
++                        violations.append(f"multiline summary needs a blank line: {label}")
++            child_scope = "nested"
++            if isinstance(node, ast.ClassDef):
++                child_scope = "private_class" if node.name.startswith("_") else "public_class"
++            visit_body(node.body, [*parents, node.name], scope=child_scope)
++
++    visit_body(tree.body, [], scope="module")
++    return violations
++
++
++@pytest.mark.parametrize("source_path", _python_sources(), ids=lambda path: path.name)
++def test_stable_domain_apis_have_english_pep257_docstrings(source_path: Path) -> None:
++    """Require English PEP 257 docstrings on stable-domain API definitions."""
++
++    violations = _docstring_violations(source_path)
++    assert not violations, "\n".join(violations)
++
++
++@pytest.mark.parametrize("source_path", _python_sources(), ids=lambda path: path.name)
++def test_stable_domain_inline_comments_remain_english(source_path: Path) -> None:
++    """Reject CJK text in Python comments within the stable canonical domains."""
++
++    source = source_path.read_text(encoding="utf-8")
++    comments = [
++        token.string
++        for token in tokenize.generate_tokens(io.StringIO(source).readline)
++        if token.type == tokenize.COMMENT
++    ]
++    assert not [comment for comment in comments if CJK_PATTERN.search(comment)]

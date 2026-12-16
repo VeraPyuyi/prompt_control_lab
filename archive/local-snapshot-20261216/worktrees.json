@@ -1,0 +1,68 @@
+{
+  "Worktrees": [
+    {
+      "Path": ".",
+      "Head": "8731bf33c87f3daacd2483f81891127b45da2532",
+      "Branch": "refs/heads/main",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/change-review-cockpit",
+      "Head": "e11f5f2284d0871393d02d053bb3687bfd5b8fc6",
+      "Branch": "refs/heads/codex/change-review-cockpit",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/docstring-verify",
+      "Head": "645208f1f93628fe062ba8b960edc1ebf952066a",
+      "Branch": "",
+      "IndexPatch": "worktree-index-3.patch"
+    },
+    {
+      "Path": ".worktrees/experiment-workspace",
+      "Head": "2c75f422582f9e48364596d54202a3de8780094d",
+      "Branch": "refs/heads/codex/experiment-workspace",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/measurement-value",
+      "Head": "8952ad2576d146d7c137d37a9b31fd67cbc19e53",
+      "Branch": "refs/heads/codex/measurement-value",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/modularize-evidence",
+      "Head": "683f55032fd9b440ad4d19596bafcc6685328d49",
+      "Branch": "refs/heads/codex/modularize-evidence",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/pr4-review",
+      "Head": "a5dd9d4ec4d6446d19ef25337cccadd1e1af3e28",
+      "Branch": "refs/heads/codex/pr4-install-review",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/prompt-control-paper-certificates",
+      "Head": "c7dcef69906bd818c9a762d6c76b29dffa2f2cf6",
+      "Branch": "refs/heads/codex/prompt-control-paper-certificates",
+      "IndexPatch": ""
+    },
+    {
+      "Path": ".worktrees/react-guided-ui",
+      "Head": "8952ad2576d146d7c137d37a9b31fd67cbc19e53",
+      "Branch": "refs/heads/feature/react-guided-ui",
+      "IndexPatch": ""
+    }
+  ],
+  "LocalHeads": [
+    "e11f5f2284d0871393d02d053bb3687bfd5b8fc6|refs/heads/codex/change-review-cockpit",
+    "2c75f422582f9e48364596d54202a3de8780094d|refs/heads/codex/experiment-workspace",
+    "8952ad2576d146d7c137d37a9b31fd67cbc19e53|refs/heads/codex/measurement-value",
+    "683f55032fd9b440ad4d19596bafcc6685328d49|refs/heads/codex/modularize-evidence",
+    "a5dd9d4ec4d6446d19ef25337cccadd1e1af3e28|refs/heads/codex/pr4-install-review",
+    "c7dcef69906bd818c9a762d6c76b29dffa2f2cf6|refs/heads/codex/prompt-control-paper-certificates",
+    "8952ad2576d146d7c137d37a9b31fd67cbc19e53|refs/heads/feature/react-guided-ui",
+    "8731bf33c87f3daacd2483f81891127b45da2532|refs/heads/main"
+  ]
+}

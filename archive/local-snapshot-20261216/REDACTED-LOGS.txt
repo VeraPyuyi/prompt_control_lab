@@ -1,0 +1,5 @@
+archive/PCL-private-acceptance/0.3.0a2-20260927/software-pytest-cancellation-final.xml
+archive/PCL-private-acceptance/0.3.0a2-20260927/software-pytest-final-head.xml
+archive/PCL-private-acceptance/0.3.0a2-20260927/software-pytest-final.xml
+archive/PCL-private-acceptance/0.3.0a2-20260927/software-pytest-pathfix.xml
+archive/PCL-private-acceptance/0.3.0a2-20260927/software-pytest.xml
